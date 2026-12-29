@@ -2007,9 +2007,10 @@ impl App {
         self.markup_box_fill_btn
             .set_active(status.box_style == MarkupBoxStyle::Fill);
 
+        let show_redact_strength = is_redact && status.redact_mode != MarkupRedactMode::Black;
         self.set_control_visible(&self.markup_redact_mode_box, is_redact);
-        self.set_control_visible(&self.markup_redact_str_sep, is_redact);
-        self.set_control_visible(&self.markup_redact_str_box, is_redact);
+        self.set_control_visible(&self.markup_redact_str_sep, show_redact_strength);
+        self.set_control_visible(&self.markup_redact_str_box, show_redact_strength);
         for (button, mode) in self.markup_redact_mode_btns.iter().zip(ALL_REDACT_MODES) {
             button.set_active(status.redact_mode == mode);
         }
@@ -2025,17 +2026,36 @@ impl App {
         self.markup_text_plain_btn
             .set_active(status.text_style == MarkupTextStyle::Plain);
 
-        if status.shape_count == 0 {
-            self.markup_copy_split.add_css_class("empty");
-        } else {
-            self.markup_copy_split.remove_css_class("empty");
-        }
-
-        if !is_text {
-            self.cancel_text_entry();
-        }
+        self.sync_markup_copy_style();
 
         self.updating_markup_style.set(false);
+    }
+
+    fn sync_markup_copy_style(&self) {
+        let can_copy = (self
+            .view
+            .markup_status()
+            .is_some_and(|status| status.shape_count > 0)
+            || self.has_pending_markup_text())
+            && !self.view.markup_has_draft();
+        if can_copy {
+            self.markup_copy_split.remove_css_class("empty");
+        } else {
+            self.markup_copy_split.add_css_class("empty");
+        }
+    }
+
+    fn switch_markup_tool(&self, tool: MarkupTool) {
+        if tool != MarkupTool::Text
+            && self.markup_text_anchor.get().is_some()
+            && !self.commit_text_entry()
+        {
+            if let Some(status) = self.view.markup_status() {
+                self.sync_markup_controls(status);
+            }
+            return;
+        }
+        self.view.set_markup_tool(tool);
     }
 
     fn open_text_entry(&self, widget_x: f64, widget_y: f64, anchor: MarkupPoint) {
@@ -3916,12 +3936,12 @@ impl App {
                 self.update_rotation_controls();
             }
             Command::ToggleMarkup => self.toggle_markup(),
-            Command::MarkupBox => self.view.set_markup_tool(MarkupTool::Box),
-            Command::MarkupArrow => self.view.set_markup_tool(MarkupTool::Arrow),
-            Command::MarkupPen => self.view.set_markup_tool(MarkupTool::Pen),
-            Command::MarkupHighlight => self.view.set_markup_tool(MarkupTool::Highlight),
-            Command::MarkupRedact => self.view.set_markup_tool(MarkupTool::Redact),
-            Command::MarkupText => self.view.set_markup_tool(MarkupTool::Text),
+            Command::MarkupBox => self.switch_markup_tool(MarkupTool::Box),
+            Command::MarkupArrow => self.switch_markup_tool(MarkupTool::Arrow),
+            Command::MarkupPen => self.switch_markup_tool(MarkupTool::Pen),
+            Command::MarkupHighlight => self.switch_markup_tool(MarkupTool::Highlight),
+            Command::MarkupRedact => self.switch_markup_tool(MarkupTool::Redact),
+            Command::MarkupText => self.switch_markup_tool(MarkupTool::Text),
             Command::CopyMarkup => self.copy_markup(false),
             Command::CopyMarkupAndClose => self.copy_markup(true),
             Command::SaveMarkupCopy => self.save_markup_copy(),

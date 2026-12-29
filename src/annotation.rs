@@ -160,9 +160,9 @@ pub(crate) enum BoxStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RedactMode {
-    #[default]
     Blur,
     Pixel,
+    #[default]
     Black,
 }
 
@@ -338,7 +338,7 @@ impl Default for Session {
             text_color: InkColor::Red,
             stroke_size: StrokeSize::Medium,
             box_style: BoxStyle::Outline,
-            redact_mode: RedactMode::Blur,
+            redact_mode: RedactMode::default(),
             redact_strength: RedactStrength::Strong,
             text_style: TextStyle::Pill,
             shapes: Vec::new(),
@@ -505,10 +505,13 @@ impl Session {
         };
         let min_dist = minimum_distance.max(0.0);
         let valid = match &draft.kind {
-            ShapeKind::Box { start, end, .. }
-            | ShapeKind::Arrow { start, end }
-            | ShapeKind::Redact { start, end, .. } => {
+            ShapeKind::Box { start, end, .. } | ShapeKind::Arrow { start, end } => {
                 (end.x - start.x).hypot(end.y - start.y) >= min_dist
+            }
+            ShapeKind::Redact { start, end, .. } => {
+                let width = (end.x - start.x).abs();
+                let height = (end.y - start.y).abs();
+                width >= 1.0 && height >= 1.0 && width.hypot(height) >= min_dist
             }
             ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
                 points.len() >= 2
@@ -820,6 +823,42 @@ fn effective_pixel(
     pixels.pixel(x, y)
 }
 
+fn fill_black_rect(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64) {
+    let _ = cr.save();
+    cr.set_operator(cairo::Operator::Source);
+    cr.rectangle(x, y, width, height);
+    cr.set_source_rgba(0.059, 0.090, 0.165, 1.0);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+/// Re-stamp any earlier Black redactions inside `(sx0, sy0, sx1, sy1)` so they stay opaque.
+fn restore_black_rects(
+    cr: &cairo::Context,
+    sx0: f64,
+    sy0: f64,
+    sx1: f64,
+    sy1: f64,
+    scale: f64,
+    prior_black_rects: &[(f64, f64, f64, f64)],
+) {
+    for &(bx0, by0, bx1, by1) in prior_black_rects {
+        let ix0 = bx0.max(sx0);
+        let iy0 = by0.max(sy0);
+        let ix1 = bx1.min(sx1);
+        let iy1 = by1.min(sy1);
+        if ix1 > ix0 && iy1 > iy0 {
+            fill_black_rect(
+                cr,
+                ix0 * scale,
+                iy0 * scale,
+                (ix1 - ix0) * scale,
+                (iy1 - iy0) * scale,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_redact(
     cr: &cairo::Context,
@@ -847,22 +886,13 @@ fn draw_redact(
     let dw = sw * scale;
     let dh = sh * scale;
 
-    let fill_opaque_black = || {
-        let _ = cr.save();
-        cr.set_operator(cairo::Operator::Source);
-        cr.rectangle(dx, dy, dw, dh);
-        cr.set_source_rgba(0.059, 0.090, 0.165, 1.0);
-        let _ = cr.fill();
-        let _ = cr.restore();
-    };
-
     if mode == RedactMode::Black {
-        fill_opaque_black();
+        fill_black_rect(cr, dx, dy, dw, dh);
         return;
     }
     let Some(pixels) = source_pixels else {
         // Fail closed: never leave redacted content uncovered.
-        fill_opaque_black();
+        fill_black_rect(cr, dx, dy, dw, dh);
         return;
     };
 
@@ -876,158 +906,180 @@ fn draw_redact(
     match mode {
         RedactMode::Black => unreachable!(),
         RedactMode::Pixel => {
-            let block_frac = match strength {
-                RedactStrength::Soft => 0.012,
-                RedactStrength::Strong => 0.024,
-            };
-            let block = (source_min_dim * block_frac).round().clamp(5.0, 28.0) as usize;
-            let _ = cr.save();
-            cr.set_operator(cairo::Operator::Source);
-            let mut by = y0;
-            while by < y1 {
-                let by_end = (by + block).min(y1);
-                let mut bx = x0;
-                while bx < x1 {
-                    let bx_end = (bx + block).min(x1);
-                    let mut sum_r = 0_u64;
-                    let mut sum_g = 0_u64;
-                    let mut sum_b = 0_u64;
-                    let mut count = 0_u64;
-                    for py in by..by_end {
-                        for px in bx..bx_end {
-                            let [r, g, b, _] = effective_pixel(pixels, px, py, prior_black_rects);
-                            sum_r += u64::from(r);
-                            sum_g += u64::from(g);
-                            sum_b += u64::from(b);
-                            count += 1;
-                        }
-                    }
-                    let count = count.max(1);
-                    cr.set_source_rgba(
-                        (sum_r / count) as f64 / 255.0,
-                        (sum_g / count) as f64 / 255.0,
-                        (sum_b / count) as f64 / 255.0,
-                        1.0,
-                    );
-                    cr.rectangle(
-                        bx as f64 * scale,
-                        by as f64 * scale,
-                        (bx_end - bx) as f64 * scale + 0.5,
-                        (by_end - by) as f64 * scale + 0.5,
-                    );
-                    let _ = cr.fill();
-                    bx = bx_end;
-                }
-                by = by_end;
-            }
-            let _ = cr.restore();
-            // Re-stamp any earlier Black redactions inside this region so they remain opaque.
-            for &(bx0, by0, bx1, by1) in prior_black_rects {
-                let ix0 = bx0.max(sx0);
-                let iy0 = by0.max(sy0);
-                let ix1 = bx1.min(sx1);
-                let iy1 = by1.min(sy1);
-                if ix1 > ix0 && iy1 > iy0 {
-                    let _ = cr.save();
-                    cr.set_operator(cairo::Operator::Source);
-                    cr.rectangle(
-                        ix0 * scale,
-                        iy0 * scale,
-                        (ix1 - ix0) * scale,
-                        (iy1 - iy0) * scale,
-                    );
-                    cr.set_source_rgba(0.059, 0.090, 0.165, 1.0);
-                    let _ = cr.fill();
-                    let _ = cr.restore();
-                }
-            }
+            draw_pixel_redact(
+                cr,
+                x0,
+                y0,
+                x1,
+                y1,
+                scale,
+                source_min_dim,
+                strength,
+                pixels,
+                prior_black_rects,
+            );
+            restore_black_rects(cr, sx0, sy0, sx1, sy1, scale, prior_black_rects);
         }
         RedactMode::Blur => {
-            let radius_frac = match strength {
-                RedactStrength::Soft => 0.010,
-                RedactStrength::Strong => 0.022,
-            };
-            let source_radius = (source_min_dim * radius_frac).round().clamp(4.0, 24.0);
-            // Bound the working blur buffer so large 4K/12MP selections stay fast.
-            let max_dim = 512.0_f64;
-            let downsample = (rw.max(rh) as f64 / max_dim).max(1.0);
-            let bw = ((rw as f64 / downsample).round() as usize).clamp(1, rw);
-            let bh = ((rh as f64 / downsample).round() as usize).clamp(1, rh);
-            let radius = (source_radius / downsample).round().max(2.0) as usize;
-
-            let mut buf = vec![0_u8; bw * bh * 4];
-            for ry in 0..bh {
-                let sy = y0 + ((ry as f64 + 0.5) * rh as f64 / bh as f64).floor() as usize;
-                let sy = sy.min(y1 - 1);
-                for rx in 0..bw {
-                    let sx = x0 + ((rx as f64 + 0.5) * rw as f64 / bw as f64).floor() as usize;
-                    let sx = sx.min(x1 - 1);
-                    let [r, g, b, _a] = effective_pixel(pixels, sx, sy, prior_black_rects);
-                    // Store opaque premultiplied BGRA for Cairo ARgb32 so transparent
-                    // regions cannot leak underlying detail.
-                    let idx = (ry * bw + rx) * 4;
-                    buf[idx] = b;
-                    buf[idx + 1] = g;
-                    buf[idx + 2] = r;
-                    buf[idx + 3] = 255;
-                }
-            }
-            box_blur_bgra(&mut buf, bw, bh, radius);
-            box_blur_bgra(&mut buf, bw, bh, radius);
-            let stride = match i32::try_from(bw * 4) {
-                Ok(stride) => stride,
-                Err(_) => {
-                    fill_opaque_black();
-                    return;
-                }
-            };
-            if let Ok(surface) = cairo::ImageSurface::create_for_data(
-                buf,
-                cairo::Format::ARgb32,
-                bw as i32,
-                bh as i32,
-                stride,
+            if !draw_blur_redact(
+                cr,
+                dx,
+                dy,
+                dw,
+                dh,
+                x0,
+                y0,
+                rw,
+                rh,
+                scale,
+                source_min_dim,
+                strength,
+                pixels,
+                prior_black_rects,
             ) {
-                let _ = cr.save();
-                cr.set_operator(cairo::Operator::Source);
-                cr.rectangle(dx, dy, dw, dh);
-                cr.clip();
-                cr.translate(x0 as f64 * scale, y0 as f64 * scale);
-                cr.scale(
-                    (rw as f64 / bw as f64) * scale,
-                    (rh as f64 / bh as f64) * scale,
-                );
-                let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-                // Clamp edge sampling so upscaling never blends transparent border pixels.
-                cr.source().set_extend(cairo::Extend::Pad);
-                let _ = cr.paint();
-                let _ = cr.restore();
-            } else {
-                // Fail closed when Cairo cannot allocate the blur surface.
-                fill_opaque_black();
+                fill_black_rect(cr, dx, dy, dw, dh);
             }
-            // Re-stamp any earlier Black redactions inside this region so they remain opaque.
-            for &(bx0, by0, bx1, by1) in prior_black_rects {
-                let ix0 = bx0.max(sx0);
-                let iy0 = by0.max(sy0);
-                let ix1 = bx1.min(sx1);
-                let iy1 = by1.min(sy1);
-                if ix1 > ix0 && iy1 > iy0 {
-                    let _ = cr.save();
-                    cr.set_operator(cairo::Operator::Source);
-                    cr.rectangle(
-                        ix0 * scale,
-                        iy0 * scale,
-                        (ix1 - ix0) * scale,
-                        (iy1 - iy0) * scale,
-                    );
-                    cr.set_source_rgba(0.059, 0.090, 0.165, 1.0);
-                    let _ = cr.fill();
-                    let _ = cr.restore();
-                }
-            }
+            restore_black_rects(cr, sx0, sy0, sx1, sy1, scale, prior_black_rects);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pixel_redact(
+    cr: &cairo::Context,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    scale: f64,
+    source_min_dim: f64,
+    strength: RedactStrength,
+    pixels: &SourcePixels,
+    prior_black_rects: &[(f64, f64, f64, f64)],
+) {
+    let block_frac = match strength {
+        RedactStrength::Soft => 0.012,
+        RedactStrength::Strong => 0.024,
+    };
+    let block = (source_min_dim * block_frac).round().clamp(5.0, 28.0) as usize;
+    let _ = cr.save();
+    cr.set_operator(cairo::Operator::Source);
+    let mut by = y0;
+    while by < y1 {
+        let by_end = (by + block).min(y1);
+        let mut bx = x0;
+        while bx < x1 {
+            let bx_end = (bx + block).min(x1);
+            let mut sum_r = 0_u64;
+            let mut sum_g = 0_u64;
+            let mut sum_b = 0_u64;
+            let mut count = 0_u64;
+            for py in by..by_end {
+                for px in bx..bx_end {
+                    let [r, g, b, _] = effective_pixel(pixels, px, py, prior_black_rects);
+                    sum_r += u64::from(r);
+                    sum_g += u64::from(g);
+                    sum_b += u64::from(b);
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            cr.set_source_rgba(
+                (sum_r / count) as f64 / 255.0,
+                (sum_g / count) as f64 / 255.0,
+                (sum_b / count) as f64 / 255.0,
+                1.0,
+            );
+            cr.rectangle(
+                bx as f64 * scale,
+                by as f64 * scale,
+                (bx_end - bx) as f64 * scale + 0.5,
+                (by_end - by) as f64 * scale + 0.5,
+            );
+            let _ = cr.fill();
+            bx = bx_end;
+        }
+        by = by_end;
+    }
+    let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_blur_redact(
+    cr: &cairo::Context,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+    scale: f64,
+    source_min_dim: f64,
+    strength: RedactStrength,
+    pixels: &SourcePixels,
+    prior_black_rects: &[(f64, f64, f64, f64)],
+) -> bool {
+    let radius_frac = match strength {
+        RedactStrength::Soft => 0.010,
+        RedactStrength::Strong => 0.022,
+    };
+    let source_radius = (source_min_dim * radius_frac).round().clamp(4.0, 24.0);
+    // Bound the working blur buffer so large 4K/12MP selections stay fast.
+    let max_dim = 512.0_f64;
+    let downsample = (rw.max(rh) as f64 / max_dim).max(1.0);
+    let bw = ((rw as f64 / downsample).round() as usize).clamp(1, rw);
+    let bh = ((rh as f64 / downsample).round() as usize).clamp(1, rh);
+    let radius = (source_radius / downsample).round().max(2.0) as usize;
+    let y1 = y0 + rh;
+    let x1 = x0 + rw;
+
+    let mut buf = vec![0_u8; bw * bh * 4];
+    for ry in 0..bh {
+        let sy = (y0 + ((ry as f64 + 0.5) * rh as f64 / bh as f64).floor() as usize).min(y1 - 1);
+        for rx in 0..bw {
+            let sx =
+                (x0 + ((rx as f64 + 0.5) * rw as f64 / bw as f64).floor() as usize).min(x1 - 1);
+            let [r, g, b, _a] = effective_pixel(pixels, sx, sy, prior_black_rects);
+            // Store opaque premultiplied BGRA for Cairo ARgb32 so transparent
+            // regions cannot leak underlying detail.
+            let idx = (ry * bw + rx) * 4;
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = 255;
+        }
+    }
+    box_blur_bgra(&mut buf, bw, bh, radius);
+    box_blur_bgra(&mut buf, bw, bh, radius);
+    let Ok(stride) = i32::try_from(bw * 4) else {
+        return false;
+    };
+    let Ok(surface) = cairo::ImageSurface::create_for_data(
+        buf,
+        cairo::Format::ARgb32,
+        bw as i32,
+        bh as i32,
+        stride,
+    ) else {
+        return false;
+    };
+    let _ = cr.save();
+    cr.set_operator(cairo::Operator::Source);
+    cr.rectangle(dx, dy, dw, dh);
+    cr.clip();
+    cr.translate(x0 as f64 * scale, y0 as f64 * scale);
+    cr.scale(
+        (rw as f64 / bw as f64) * scale,
+        (rh as f64 / bh as f64) * scale,
+    );
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    // Clamp edge sampling so upscaling never blends transparent border pixels.
+    cr.source().set_extend(cairo::Extend::Pad);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    true
 }
 
 /// Sliding-window separable box blur in O(width * height) regardless of radius.
@@ -1393,6 +1445,17 @@ mod tests {
         assert_eq!(session.status().stroke_size, StrokeSize::Medium);
         session.step_stroke_size(-1);
         assert_eq!(session.status().stroke_size, StrokeSize::Medium);
+    }
+
+    #[test]
+    fn redact_defaults_to_black_and_rejects_flat_drags() {
+        let mut session = Session::default();
+        assert_eq!(session.status().redact_mode, RedactMode::Black);
+        session.set_tool(Tool::Redact);
+        assert!(session.begin(point(10.0, 10.0)));
+        session.update(point(80.0, 10.0));
+        assert_eq!(session.commit(3.0), CommitResult::TooSmall);
+        assert_eq!(session.status().shape_count, 0);
     }
 
     #[test]

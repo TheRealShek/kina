@@ -720,7 +720,7 @@ impl App {
             let app = self.clone();
             button.connect_toggled(move |toggle| {
                 if !app.updating_markup_style.get() && toggle.is_active() {
-                    app.view.set_markup_tool(tool);
+                    app.switch_markup_tool(tool);
                 }
             });
         }
@@ -796,6 +796,12 @@ impl App {
         let app = self.clone();
         self.markup_text_entry.connect_activate(move |_| {
             app.commit_text_entry();
+        });
+
+        let app = self.clone();
+        self.markup_text_entry.connect_changed(move |_| {
+            app.sync_markup_copy_style();
+            app.sync_action_enabled();
         });
     }
 
@@ -1117,7 +1123,7 @@ impl App {
                     if !is_user_bound {
                         match normalized {
                             gdk::Key::r => {
-                                app.view.set_markup_tool(MarkupTool::Redact);
+                                app.switch_markup_tool(MarkupTool::Redact);
                                 return glib::Propagation::Stop;
                             }
                             gdk::Key::bracketleft => {
@@ -1792,8 +1798,8 @@ fn build_markup_inspector() -> MarkupInspector {
     let mut redact_mode_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
     for (index, (label, tip)) in [
         ("Blur", "Smooth blur"),
-        ("Pixel", "Irreversible pixelate"),
-        ("Black", "Irreversible blackout"),
+        ("Pixel", "Pixelate (use Black for secrets)"),
+        ("Black", "Opaque blackout (recommended for secrets)"),
     ]
     .into_iter()
     .enumerate()
@@ -1804,7 +1810,7 @@ fn build_markup_inspector() -> MarkupInspector {
         if let Some(first) = redact_mode_btns.first() {
             button.set_group(Some(first));
         }
-        if index == 0 {
+        if index == 2 {
             button.set_active(true);
         }
         redact_mode_box.append(&button);
