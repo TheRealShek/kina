@@ -78,6 +78,7 @@ impl App {
         control_bar.set_margin_end(12);
 
         let markup_hint = gtk::Label::new(Some("Copies to clipboard · Original unchanged"));
+        markup_hint.set_accessible_role(gtk::AccessibleRole::Status);
         markup_hint.add_css_class("osd-surface");
         markup_hint.add_css_class("markup-hint");
         markup_hint.set_halign(gtk::Align::Center);
@@ -278,9 +279,11 @@ impl App {
             rotation_controls: photo.rotation_controls,
             rotation_controls_separator: photo.rotation_controls_separator,
             rotation_status_label: photo.rotation_status_label,
+            reset_rotation_btn: photo.reset_rotation_btn.clone(),
             markup_separator: photo.markup_separator,
             markup_btn: photo.markup_btn,
             markup_hint_revealer,
+            markup_hint,
             markup_controls,
             markup_controls_separator,
             markup_box_btn,
@@ -357,6 +360,7 @@ impl App {
             indicator_timer: TimerSlot::default(),
             toast_timer: TimerSlot::default(),
             undo_timer: TimerSlot::default(),
+            loading_timer: TimerSlot::default(),
             svg_timer: TimerSlot::default(),
             svg_renders: RefCell::new(ScanQueue::default()),
             markup_action: gio::SimpleAction::new(Action::Markup.name(), None),
@@ -1191,6 +1195,7 @@ fn build_status_area() -> (gtk::Box, gtk::Label, gtk::Label) {
     let status = gtk::Label::new(Some("Open a file or folder…"));
     status.set_wrap(true);
     status.set_justify(gtk::Justification::Center);
+    status.set_accessible_role(gtk::AccessibleRole::Status);
     status.add_css_class("status");
     let status_hint = gtk::Label::new(Some("Or drag and drop a photo or video here"));
     status_hint.set_wrap(true);
@@ -1561,6 +1566,7 @@ fn build_photo_controls() -> PhotoControls {
     let rotation_controls_separator = gtk::Separator::new(gtk::Orientation::Vertical);
     rotation_controls.append(&rotation_controls_separator);
     let rotation_status_label = gtk::Label::new(None);
+    rotation_status_label.set_accessible_role(gtk::AccessibleRole::Status);
     rotation_status_label.add_css_class("rotation-status");
     rotation_controls.append(&rotation_status_label);
     let reset_rotation_btn = gtk::Button::from_icon_name("kina-edit-undo-symbolic");
@@ -2107,6 +2113,7 @@ fn viewer_menu_models(
         Some(&Action::Help.detailed_name()),
     );
     let trash = gio::Menu::new();
+    trash.append(Some("Undo"), Some(&Action::Undo.detailed_name()));
     trash.append(Some("Move to Trash"), Some(&Action::Trash.detailed_name()));
 
     let more = gio::Menu::new();
@@ -2296,6 +2303,7 @@ mod tests {
                 "View",
                 "Navigate",
                 "Keyboard Shortcuts",
+                "Undo",
                 "Move to Trash",
             ]
         );
@@ -2315,7 +2323,8 @@ mod tests {
             (0, Action::OpenFile),
             (1, Action::OpenFolder),
             (5, Action::Help),
-            (6, Action::Trash),
+            (6, Action::Undo),
+            (7, Action::Trash),
         ] {
             assert_eq!(
                 rows[index].1.as_deref(),
