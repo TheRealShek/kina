@@ -1097,10 +1097,7 @@ impl ImageView {
         *self.imp().on_annotation_changed.borrow_mut() = Some(Box::new(f));
     }
 
-    pub(crate) fn connect_text_place_requested(
-        &self,
-        f: impl Fn(f64, f64, Point) + 'static,
-    ) {
+    pub(crate) fn connect_text_place_requested(&self, f: impl Fn(f64, f64, Point) + 'static) {
         *self.imp().on_text_place_requested.borrow_mut() =
             Some(Box::new(move |(x, y, point)| f(x, y, point)));
     }
@@ -1232,7 +1229,10 @@ impl ImageView {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 };
-                if view.markup_status().is_some_and(|status| status.tool == Tool::Text) {
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Text)
+                {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     view.emit_text_place_requested(x, y, point);
                     return;

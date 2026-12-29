@@ -77,8 +77,7 @@ impl App {
         control_bar.set_margin_start(12);
         control_bar.set_margin_end(12);
 
-        let (markup_hint_revealer, markup_hint, markup_shortcut_label) =
-            build_markup_status_cue();
+        let (markup_hint_revealer, markup_hint, markup_shortcut_label) = build_markup_status_cue();
         markup_hint.set_accessible_role(gtk::AccessibleRole::Status);
         control_bar.append(&markup_hint_revealer);
 
@@ -790,10 +789,9 @@ impl App {
         }
 
         let app = self.clone();
-        self.view
-            .connect_text_place_requested(move |x, y, anchor| {
-                app.open_text_entry(x, y, anchor);
-            });
+        self.view.connect_text_place_requested(move |x, y, anchor| {
+            app.open_text_entry(x, y, anchor);
+        });
 
         let app = self.clone();
         self.markup_text_entry.connect_activate(move |_| {
@@ -1779,9 +1777,8 @@ fn build_markup_inspector() -> MarkupInspector {
         swatch_row.append(&button);
         color_btns.push(button);
     }
-    let color_btns: [gtk::ToggleButton; 7] = color_btns
-        .try_into()
-        .expect("ALL_COLORS has seven entries");
+    let color_btns: [gtk::ToggleButton; 7] =
+        color_btns.try_into().expect("ALL_COLORS has seven entries");
     shelf.append(&swatch_row);
 
     let swatch_sep = gtk::Separator::new(gtk::Orientation::Vertical);
@@ -2001,9 +1998,8 @@ fn build_markup_controls() -> MarkupControls {
         }
         tool_btns.push(btn);
     }
-    let tool_btns: [gtk::ToggleButton; 6] = tool_btns
-        .try_into()
-        .expect("tool_specs has six entries");
+    let tool_btns: [gtk::ToggleButton; 6] =
+        tool_btns.try_into().expect("tool_specs has six entries");
 
     let markup_tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     markup_tools.set_halign(gtk::Align::Center);

@@ -1377,7 +1377,11 @@ mod tests {
         let stride = surface.stride() as usize;
         let data = surface.data().unwrap();
         let idx = 24 * stride + 24 * 4;
-        assert_eq!(data[idx + 3], 255, "missing pixels must still paint opaque black");
+        assert_eq!(
+            data[idx + 3],
+            255,
+            "missing pixels must still paint opaque black"
+        );
         assert!(data[idx + 2] < 30 && data[idx + 1] < 30);
     }
 

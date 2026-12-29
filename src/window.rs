@@ -18,9 +18,8 @@ use gtk::{gdk, gio, glib};
 
 use crate::annotation::{
     BoxStyle as MarkupBoxStyle, InkColor as MarkupColor, MAX_SHAPES, Point as MarkupPoint,
-    RedactMode as MarkupRedactMode, RedactStrength as MarkupRedactStrength,
-    Status as MarkupStatus, StrokeSize as MarkupStrokeSize, TextStyle as MarkupTextStyle,
-    Tool as MarkupTool,
+    RedactMode as MarkupRedactMode, RedactStrength as MarkupRedactStrength, Status as MarkupStatus,
+    StrokeSize as MarkupStrokeSize, TextStyle as MarkupTextStyle, Tool as MarkupTool,
 };
 use crate::config::{self, Config, FitMode, SubtitleMode};
 use crate::fileops;
@@ -2056,8 +2055,7 @@ impl App {
     }
 
     fn has_pending_markup_text(&self) -> bool {
-        self.markup_text_anchor.get().is_some()
-            && !self.markup_text_entry.text().trim().is_empty()
+        self.markup_text_anchor.get().is_some() && !self.markup_text_entry.text().trim().is_empty()
     }
 
     fn commit_text_entry(&self) -> bool {
@@ -2193,8 +2191,10 @@ impl App {
 
         let source_path = self.current_path();
         let app = self.clone();
-        dialog.save(Some(&self.win), gio::Cancellable::NONE, move |result| {
-            match result {
+        dialog.save(
+            Some(&self.win),
+            gio::Cancellable::NONE,
+            move |result| match result {
                 Ok(file) => {
                     let Some(path) = file.path() else {
                         app.show_toast("Cannot save to that location");
@@ -2213,8 +2213,8 @@ impl App {
                 }
                 Err(error) if dialog_was_cancelled(&error) => {}
                 Err(error) => app.show_toast(&format!("Save failed: {error}")),
-            }
-        });
+            },
+        );
     }
 
     fn on_player_event(self: &Rc<Self>, event: player::Event) {
@@ -4336,7 +4336,8 @@ fn same_file_destination(original: &Path, candidate: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(orig_meta), Ok(cand_meta)) = (std::fs::metadata(original), std::fs::metadata(candidate))
+        if let (Ok(orig_meta), Ok(cand_meta)) =
+            (std::fs::metadata(original), std::fs::metadata(candidate))
             && orig_meta.dev() == cand_meta.dev()
             && orig_meta.ino() == cand_meta.ino()
         {

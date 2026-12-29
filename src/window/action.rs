@@ -259,7 +259,10 @@ impl Action {
         (Self::MarkupRedact, "Quick Markup blur / redact tool"),
         (Self::MarkupText, "Quick Markup text label tool"),
         (Self::MarkupCopy, "Copy the annotated image"),
-        (Self::MarkupCopyAndClose, "Copy the annotated image and close Quick Markup"),
+        (
+            Self::MarkupCopyAndClose,
+            "Copy the annotated image and close Quick Markup",
+        ),
         (Self::MarkupSaveCopy, "Save an annotated copy as PNG"),
         (Self::MarkupClear, "Clear all annotations"),
         (Self::Save, "Save rotation to the file"),
