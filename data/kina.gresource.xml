@@ -19,6 +19,14 @@
     <file alias="kina-edit-undo-symbolic.svg">icons/kina-edit-undo-symbolic.svg</file>
     <file alias="kina-edit-clear-all-symbolic.svg">icons/kina-edit-clear-all-symbolic.svg</file>
     <file alias="kina-edit-copy-symbolic.svg">icons/kina-edit-copy-symbolic.svg</file>
+    <file alias="kina-markup-select-symbolic.svg">icons/kina-markup-select-symbolic.svg</file>
+    <file alias="kina-markup-box-symbolic.svg">icons/kina-markup-box-symbolic.svg</file>
+    <file alias="kina-markup-arrow-symbolic.svg">icons/kina-markup-arrow-symbolic.svg</file>
+    <file alias="kina-markup-pen-symbolic.svg">icons/kina-markup-pen-symbolic.svg</file>
+    <file alias="kina-markup-highlight-symbolic.svg">icons/kina-markup-highlight-symbolic.svg</file>
+    <file alias="kina-markup-redact-symbolic.svg">icons/kina-markup-redact-symbolic.svg</file>
+    <file alias="kina-markup-text-symbolic.svg">icons/kina-markup-text-symbolic.svg</file>
+    <file alias="kina-go-down-symbolic.svg">icons/kina-go-down-symbolic.svg</file>
     <file alias="kina-playback-speed-symbolic.svg">icons/kina-playback-speed-symbolic.svg</file>
     <file alias="kina-zoom-symbolic.svg">icons/kina-zoom-symbolic.svg</file>
   </gresource>

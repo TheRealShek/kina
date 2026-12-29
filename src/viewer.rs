@@ -16,7 +16,10 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{glib, graphene, gsk};
 
-use crate::annotation::{self, Point, Session, Status, Tool};
+use crate::annotation::{
+    self, BoxStyle, InkColor, Point, RedactMode, RedactStrength, Session, SourcePixels, Status,
+    StrokeSize, TextStyle, Tool,
+};
 
 pub(crate) const ZOOM_MIN: f64 = 0.05;
 pub(crate) const ZOOM_MAX: f64 = 20.0;
@@ -222,6 +225,8 @@ mod imp {
         pub(super) on_source_size: Callback<(f64, f64)>,
         /// Fired after a Quick Markup command changes its tool or history.
         pub(super) on_annotation_changed: Callback<Status>,
+        /// Fired when clicking the image with the Text tool active: (widget_x, widget_y, source_point).
+        pub(super) on_text_place_requested: Callback<(f64, f64, Point)>,
         /// Pointer feedback changes independently of zoom and SVG rendering.
         pub(super) on_interaction_changed: Callback<()>,
         pub(super) pan_drag: RefCell<Option<gtk::GestureDrag>>,
@@ -760,6 +765,28 @@ impl ImageView {
         true
     }
 
+    fn ensure_markup_source_pixels(&self) {
+        let texture = {
+            let st = self.imp().state.borrow();
+            let Some(session) = st.annotation.as_ref() else {
+                return;
+            };
+            if !session.needs_source_pixels() {
+                return;
+            }
+            st.paintable
+                .as_ref()
+                .and_then(|p| p.downcast_ref::<gtk::gdk::Texture>())
+                .cloned()
+        };
+        if let Some(texture) = texture
+            && let Some(pixels) = SourcePixels::from_texture(&texture)
+            && let Some(session) = self.state().annotation.as_mut()
+        {
+            session.set_source_pixels(pixels);
+        }
+    }
+
     pub(crate) fn cancel_markup(&self) -> bool {
         let changed = self.state().annotation.take().is_some();
         if changed {
@@ -803,12 +830,75 @@ impl ImageView {
     }
 
     pub(crate) fn set_markup_tool(&self, tool: Tool) {
+        self.update_markup_session(|session| session.set_tool(tool));
+        self.ensure_markup_source_pixels();
+    }
+
+    pub(crate) fn set_markup_color(&self, color: InkColor) {
+        self.update_markup_session(|session| session.set_color(color));
+    }
+
+    pub(crate) fn set_markup_stroke_size(&self, size: StrokeSize) {
+        self.update_markup_session(|session| session.set_stroke_size(size));
+    }
+
+    pub(crate) fn set_markup_box_style(&self, style: BoxStyle) {
+        self.update_markup_session(|session| session.set_box_style(style));
+    }
+
+    pub(crate) fn set_markup_palette_index(&self, index: usize) {
+        self.update_markup_session(|session| {
+            session.set_palette_index(index);
+        });
+    }
+
+    pub(crate) fn step_markup_stroke_size(&self, delta: i8) {
+        self.update_markup_session(|session| session.step_stroke_size(delta));
+    }
+
+    pub(crate) fn set_markup_redact_mode(&self, mode: RedactMode) {
+        self.update_markup_session(|session| session.set_redact_mode(mode));
+        self.ensure_markup_source_pixels();
+    }
+
+    pub(crate) fn set_markup_redact_strength(&self, strength: RedactStrength) {
+        self.update_markup_session(|session| session.set_redact_strength(strength));
+    }
+
+    pub(crate) fn set_markup_text_style(&self, style: TextStyle) {
+        self.update_markup_session(|session| session.set_text_style(style));
+    }
+
+    pub(crate) fn add_markup_text(&self, anchor: Point, text: String) -> bool {
+        let mut added = false;
+        self.update_markup_session(|session| {
+            added = session.add_text(anchor, text) == crate::annotation::CommitResult::Added;
+        });
+        added
+    }
+
+    pub(crate) fn set_markup_preview_text(&self, preview: Option<(Point, String)>) {
+        if let Some(session) = self.state().annotation.as_mut() {
+            session.set_preview_text(preview);
+        }
+        self.queue_draw();
+    }
+
+    pub(crate) fn delete_selected_markup(&self) -> bool {
+        let mut deleted = false;
+        self.update_markup_session(|session| {
+            deleted = session.delete_selected();
+        });
+        deleted
+    }
+
+    fn update_markup_session(&self, update: impl FnOnce(&mut Session)) {
         let status = {
             let mut st = self.state();
             let Some(session) = st.annotation.as_mut() else {
                 return;
             };
-            session.set_tool(tool);
+            update(session);
             session.status()
         };
         self.queue_draw();
@@ -1022,6 +1112,11 @@ impl ImageView {
         *self.imp().on_annotation_changed.borrow_mut() = Some(Box::new(f));
     }
 
+    pub(crate) fn connect_text_place_requested(&self, f: impl Fn(f64, f64, Point) + 'static) {
+        *self.imp().on_text_place_requested.borrow_mut() =
+            Some(Box::new(move |(x, y, point)| f(x, y, point)));
+    }
+
     fn emit_view_changed(&self) {
         self.emit_interaction_changed();
         let percent = self.zoom_percent();
@@ -1061,6 +1156,12 @@ impl ImageView {
     fn emit_annotation_changed(&self, status: Status) {
         if let Some(f) = self.imp().on_annotation_changed.borrow().as_ref() {
             f(status);
+        }
+    }
+
+    fn emit_text_place_requested(&self, x: f64, y: f64, point: Point) {
+        if let Some(f) = self.imp().on_text_place_requested.borrow().as_ref() {
+            f((x, y, point));
         }
     }
 
@@ -1143,6 +1244,38 @@ impl ImageView {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 };
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Text)
+                {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    view.emit_text_place_requested(x, y, point);
+                    return;
+                }
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select)
+                {
+                    let Some(transform) = view.view_transform() else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    let pad = transform.source_distance(10.0);
+                    let hit =
+                        view.state().annotation.as_mut().is_some_and(|session| {
+                            session.begin_select(point, transform.source, pad)
+                        });
+                    if hit {
+                        view.ensure_markup_source_pixels();
+                    }
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    view.queue_draw();
+                    if let Some(status) = view.markup_status() {
+                        view.emit_annotation_changed(status);
+                    }
+                    return;
+                }
+                view.ensure_markup_source_pixels();
                 let began = view
                     .state()
                     .annotation
@@ -1161,6 +1294,30 @@ impl ImageView {
             #[weak(rename_to = view)]
             self,
             move |gesture, dx, dy| {
+                let is_select = view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select);
+                if is_select {
+                    let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
+                    let Some(transform) = view.view_transform() else {
+                        return;
+                    };
+                    let (Some(start), Some(current)) = (
+                        transform.source_point((start_x, start_y), true),
+                        transform.source_point((start_x + dx, start_y + dy), true),
+                    ) else {
+                        return;
+                    };
+                    if let Some(session) = view.state().annotation.as_mut() {
+                        session.move_selected(
+                            current.x - start.x,
+                            current.y - start.y,
+                            transform.source,
+                        );
+                    }
+                    view.queue_draw();
+                    return;
+                }
                 if !view.markup_has_draft() {
                     return;
                 }
@@ -1180,6 +1337,19 @@ impl ImageView {
             #[weak(rename_to = view)]
             self,
             move |_, _, _| {
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select)
+                {
+                    if let Some(session) = view.state().annotation.as_mut() {
+                        session.end_move();
+                    }
+                    view.queue_draw();
+                    if let Some(status) = view.markup_status() {
+                        view.emit_annotation_changed(status);
+                    }
+                    return;
+                }
                 let minimum = view
                     .view_transform()
                     .map_or(3.0, |transform| transform.source_distance(3.0));

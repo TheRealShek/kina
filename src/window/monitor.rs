@@ -231,6 +231,7 @@ impl App {
         self.stop_animation();
         self.cancel_svg_renders();
         if self.view.cancel_markup() {
+            self.cancel_text_entry();
             self.update_cursor();
         }
         let snapshot = self.media.borrow().static_snapshot(path);

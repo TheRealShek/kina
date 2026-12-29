@@ -1930,12 +1930,8 @@ fn accessible_controls_follow_focus_modes_and_configured_help() {
     // Stage an enabled actionable, then let the real mode policy disable it.
     // GTK clears focus during set_enabled(false), so recovery must happen first.
     app.markup_copy_action.set_enabled(true);
-    let copy = app
-        .markup_controls
-        .last_child()
-        .unwrap()
-        .last_child()
-        .unwrap();
+    let copy = find_action_widget(&app.markup_controls, &Action::MarkupCopy.detailed_name())
+        .expect("Quick Markup toolbar contains a Copy button");
     assert!(copy.grab_focus());
     app.update_control_mode();
     assert!(
@@ -1951,7 +1947,7 @@ fn accessible_controls_follow_focus_modes_and_configured_help() {
         app.focus_is_inside(&app.view),
         "Undo becoming unavailable returns focus"
     );
-    assert!(app.markup_box_btn.grab_focus());
+    assert!(app.markup_tool_btns[0].grab_focus());
     app.dispatch_action(Action::Escape);
     assert!(!app.view.is_marking_up());
     assert!(

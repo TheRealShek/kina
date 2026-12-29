@@ -144,7 +144,7 @@ help instead of operating on the media. Control/Alt/Super shortcuts remain avail
 | Playback | `play-pause`, `seek-back`, `seek-forward`, `speed-down`, `speed-up`, `speed-reset`, `mute`, `volume-up`, `volume-down` |
 | Subtitles | `subtitle-open`, `subtitle-toggle`, `subtitle-cycle` |
 | View | `zoom-in`, `zoom-out`, `zoom-fit`, `zoom-actual`, `zoom-toggle`, `rotate-cw`, `rotate-ccw`, `fullscreen` |
-| Quick Markup | `markup`, `markup-box`, `markup-arrow`, `markup-copy`, `markup-clear` |
+| Quick Markup | `markup`, `markup-box`, `markup-arrow`, `markup-pen`, `markup-highlight`, `markup-redact`, `markup-text`, `markup-copy`, `markup-copy-close`, `markup-save-copy`, `markup-clear` |
 | External handoff | `show-in-files`, `open-with` |
 | File and session | `save`, `trash`, `undo`, `help`, `close`, `escape` |
 

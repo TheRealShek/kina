@@ -44,7 +44,13 @@ pub(super) enum Action {
     Markup,
     MarkupBox,
     MarkupArrow,
+    MarkupPen,
+    MarkupHighlight,
+    MarkupRedact,
+    MarkupText,
     MarkupCopy,
+    MarkupCopyAndClose,
+    MarkupSaveCopy,
     MarkupClear,
     Save,
     Trash,
@@ -185,7 +191,13 @@ pub(super) enum Command {
     ToggleMarkup,
     MarkupBox,
     MarkupArrow,
+    MarkupPen,
+    MarkupHighlight,
+    MarkupRedact,
+    MarkupText,
     CopyMarkup,
+    CopyMarkupAndClose,
+    SaveMarkupCopy,
     ClearMarkup,
     Save,
     Trash,
@@ -242,7 +254,16 @@ impl Action {
         (Self::Markup, "Start or cancel Quick Markup"),
         (Self::MarkupBox, "Quick Markup box tool"),
         (Self::MarkupArrow, "Quick Markup arrow tool"),
+        (Self::MarkupPen, "Quick Markup freehand pen tool"),
+        (Self::MarkupHighlight, "Quick Markup highlighter tool"),
+        (Self::MarkupRedact, "Quick Markup blur / redact tool"),
+        (Self::MarkupText, "Quick Markup text label tool"),
         (Self::MarkupCopy, "Copy the annotated image"),
+        (
+            Self::MarkupCopyAndClose,
+            "Copy the annotated image and close Quick Markup",
+        ),
+        (Self::MarkupSaveCopy, "Save an annotated copy as PNG"),
         (Self::MarkupClear, "Clear all annotations"),
         (Self::Save, "Save rotation to the file"),
         (Self::Trash, "Move to trash"),
@@ -281,7 +302,12 @@ impl Action {
         ("a", Self::Markup),
         ("b", Self::MarkupBox),
         ("<Shift>a", Self::MarkupArrow),
+        ("p", Self::MarkupPen),
+        ("h", Self::MarkupHighlight),
+        ("t", Self::MarkupText),
         ("<Control>c", Self::MarkupCopy),
+        ("<Control><Shift>c", Self::MarkupCopyAndClose),
+        ("<Control>s", Self::MarkupSaveCopy),
         ("c", Self::MarkupClear),
         ("s", Self::Save),
         ("j", Self::SeekBack),
@@ -345,7 +371,13 @@ impl Action {
             Self::Markup => "markup",
             Self::MarkupBox => "markup-box",
             Self::MarkupArrow => "markup-arrow",
+            Self::MarkupPen => "markup-pen",
+            Self::MarkupHighlight => "markup-highlight",
+            Self::MarkupRedact => "markup-redact",
+            Self::MarkupText => "markup-text",
             Self::MarkupCopy => "markup-copy",
+            Self::MarkupCopyAndClose => "markup-copy-close",
+            Self::MarkupSaveCopy => "markup-save-copy",
             Self::MarkupClear => "markup-clear",
             Self::Save => "save",
             Self::Trash => "trash",
@@ -436,7 +468,13 @@ impl Action {
             }
             Self::MarkupBox if state.marking => Command::MarkupBox,
             Self::MarkupArrow if state.marking => Command::MarkupArrow,
+            Self::MarkupPen if state.marking => Command::MarkupPen,
+            Self::MarkupHighlight if state.marking => Command::MarkupHighlight,
+            Self::MarkupRedact if state.marking => Command::MarkupRedact,
+            Self::MarkupText if state.marking => Command::MarkupText,
             Self::MarkupCopy if state.markup_can_copy => Command::CopyMarkup,
+            Self::MarkupCopyAndClose if state.markup_can_copy => Command::CopyMarkupAndClose,
+            Self::MarkupSaveCopy if state.markup_can_copy => Command::SaveMarkupCopy,
             Self::MarkupClear if state.marking && state.markup_shapes => Command::ClearMarkup,
             Self::Save if image && state.can_save && normal => Command::Save,
             Self::Trash
@@ -488,7 +526,13 @@ impl Action {
             | Self::Markup
             | Self::MarkupBox
             | Self::MarkupArrow
+            | Self::MarkupPen
+            | Self::MarkupHighlight
+            | Self::MarkupRedact
+            | Self::MarkupText
             | Self::MarkupCopy
+            | Self::MarkupCopyAndClose
+            | Self::MarkupSaveCopy
             | Self::MarkupClear
             | Self::Save
             | Self::Trash

@@ -16,7 +16,11 @@ use gtk::glib::clone;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::annotation::{MAX_SHAPES, Status as MarkupStatus, Tool as MarkupTool};
+use crate::annotation::{
+    BoxStyle as MarkupBoxStyle, InkColor as MarkupColor, MAX_SHAPES, Point as MarkupPoint,
+    RedactMode as MarkupRedactMode, RedactStrength as MarkupRedactStrength, Status as MarkupStatus,
+    StrokeSize as MarkupStrokeSize, TextStyle as MarkupTextStyle, Tool as MarkupTool,
+};
 use crate::config::{self, Config, FitMode, SubtitleMode};
 use crate::fileops;
 use crate::folder::{Destination, FileSnapshot, Folder, Navigation, RemovalOutcome, SnapshotKind};
@@ -261,10 +265,36 @@ pub(crate) struct App {
     markup_btn: gtk::Button,
     markup_hint_revealer: gtk::Revealer,
     markup_hint: gtk::Label,
+    markup_shortcut_label: gtk::Label,
+    markup_inspector_revealer: gtk::Revealer,
+    markup_inspector_tool_label: gtk::Label,
+    markup_swatch_row: gtk::Box,
+    markup_swatch_sep: gtk::Separator,
+    markup_color_btns: [gtk::ToggleButton; 7],
+    markup_size_box: gtk::Box,
+    markup_size_btns: [gtk::ToggleButton; 3],
+    markup_box_style_sep: gtk::Separator,
+    markup_box_style_box: gtk::Box,
+    markup_box_outline_btn: gtk::ToggleButton,
+    markup_box_fill_btn: gtk::ToggleButton,
+    markup_redact_mode_box: gtk::Box,
+    markup_redact_mode_btns: [gtk::ToggleButton; 3],
+    markup_redact_str_sep: gtk::Separator,
+    markup_redact_str_box: gtk::Box,
+    markup_redact_soft_btn: gtk::ToggleButton,
+    markup_redact_strong_btn: gtk::ToggleButton,
+    markup_text_style_sep: gtk::Separator,
+    markup_text_style_box: gtk::Box,
+    markup_text_pill_btn: gtk::ToggleButton,
+    markup_text_plain_btn: gtk::ToggleButton,
     markup_controls: gtk::Box,
     markup_controls_separator: gtk::Separator,
-    markup_box_btn: gtk::ToggleButton,
-    markup_arrow_btn: gtk::ToggleButton,
+    markup_tool_btns: [gtk::ToggleButton; 7],
+    markup_copy_split: gtk::Box,
+    markup_copy_label: gtk::Label,
+    markup_text_entry: gtk::Entry,
+    markup_text_anchor: Cell<Option<MarkupPoint>>,
+    updating_markup_style: Cell<bool>,
     transport: gtk::Box,
     video_top_row: gtk::Box,
     video_main_row: gtk::Box,
@@ -357,7 +387,13 @@ pub(crate) struct App {
     markup_action: gio::SimpleAction,
     markup_box_action: gio::SimpleAction,
     markup_arrow_action: gio::SimpleAction,
+    markup_pen_action: gio::SimpleAction,
+    markup_highlight_action: gio::SimpleAction,
+    markup_redact_action: gio::SimpleAction,
+    markup_text_action: gio::SimpleAction,
     markup_copy_action: gio::SimpleAction,
+    markup_copy_close_action: gio::SimpleAction,
+    markup_save_copy_action: gio::SimpleAction,
     markup_clear_action: gio::SimpleAction,
     save_action: gio::SimpleAction,
     undo_action: gio::SimpleAction,
@@ -1227,7 +1263,9 @@ impl App {
             return;
         }
         if self.controls_stack.visible_child_name().as_deref() == Some("markup") {
+            let narrow_copy = width > 0 && width < 620;
             let stack_markup = width > 0 && width < 520;
+            self.markup_copy_label.set_visible(!narrow_copy);
             self.markup_controls.set_orientation(if stack_markup {
                 gtk::Orientation::Vertical
             } else {
@@ -1843,6 +1881,8 @@ impl App {
             "Copies to clipboard · Original unchanged".to_string()
         };
         self.markup_hint.set_text(&text);
+        self.markup_hint_revealer
+            .set_reveal_child(self.view.is_marking_up() && saving_rotation.is_some());
     }
 
     /// Only controls relevant to the current medium occupy the bottom
@@ -1889,9 +1929,19 @@ impl App {
         self.set_control_visible(&self.transport, video);
         self.set_control_visible(&self.markup_btn, markup_available);
         self.set_control_visible(&self.markup_separator, markup_available);
-        self.markup_hint_revealer.set_reveal_child(marking);
+        let saving_now = self
+            .operations
+            .borrow()
+            .saving_rotation(&self.navigation.borrow())
+            .is_some();
+        self.markup_hint_revealer
+            .set_reveal_child(marking && saving_now);
+        self.markup_inspector_revealer.set_reveal_child(marking);
+        if !marking {
+            self.cancel_text_entry();
+        }
         self.toast_revealer
-            .set_margin_bottom(if marking { 116 } else { 76 });
+            .set_margin_bottom(if marking { 126 } else { 76 });
         self.set_control_visible(&self.prev_btn, has_multiple && !marking);
         self.set_control_visible(&self.next_btn, has_multiple && !marking);
         rebuild_markup_context(&self.markup_context_menu, markup_available);
@@ -1908,10 +1958,7 @@ impl App {
         self.rebuild_tracks_menu();
         self.set_control_visible(&self.control_bar, photo || video || marking);
         if let Some(status) = status {
-            self.markup_box_btn
-                .set_active(status.tool == MarkupTool::Box);
-            self.markup_arrow_btn
-                .set_active(status.tool == MarkupTool::Arrow);
+            self.sync_markup_controls(status);
         }
         self.update_zoom_label();
         self.update_rotation_controls();
@@ -1920,8 +1967,242 @@ impl App {
         self.fit_seek_bar();
     }
 
+    fn sync_markup_controls(&self, status: MarkupStatus) {
+        const ALL_TOOLS: [MarkupTool; 7] = [
+            MarkupTool::Select,
+            MarkupTool::Box,
+            MarkupTool::Arrow,
+            MarkupTool::Pen,
+            MarkupTool::Highlight,
+            MarkupTool::Redact,
+            MarkupTool::Text,
+        ];
+        const ALL_COLORS: [MarkupColor; 7] = [
+            MarkupColor::Red,
+            MarkupColor::Yellow,
+            MarkupColor::Green,
+            MarkupColor::Pink,
+            MarkupColor::Blue,
+            MarkupColor::White,
+            MarkupColor::Ink,
+        ];
+        const ALL_REDACT_MODES: [MarkupRedactMode; 3] = [
+            MarkupRedactMode::Blur,
+            MarkupRedactMode::Pixel,
+            MarkupRedactMode::Black,
+        ];
+
+        self.updating_markup_style.set(true);
+
+        for (button, tool) in self.markup_tool_btns.iter().zip(ALL_TOOLS) {
+            button.set_active(status.tool == tool);
+        }
+
+        // When Select is active with a selected shape, show that shape's style controls.
+        let effective_tool = if status.tool == MarkupTool::Select {
+            status.selected_tool
+        } else {
+            Some(status.tool)
+        };
+        self.markup_inspector_revealer
+            .set_reveal_child(self.view.is_marking_up() && effective_tool.is_some());
+
+        let status_text = match status.shape_count {
+            0 => "Original unchanged".to_owned(),
+            1 => "1 edit · Original unchanged".to_owned(),
+            count => format!("{count} edits · Original unchanged"),
+        };
+        if self
+            .operations
+            .borrow()
+            .saving_rotation(&self.navigation.borrow())
+            .is_none()
+        {
+            self.markup_hint.set_text(&status_text);
+        }
+        self.markup_inspector_tool_label
+            .set_text(effective_tool.map_or("SELECT", MarkupTool::label));
+
+        let shortcut_hint = match status.tool {
+            MarkupTool::Select => "Click to select · Drag to move · Delete removes",
+            MarkupTool::Box | MarkupTool::Arrow | MarkupTool::Pen => {
+                "1–5 color · [ / ] stroke · Ctrl+Z undo · Ctrl+C copy"
+            }
+            MarkupTool::Highlight => "1–4 color · [ / ] stroke · Drag across text",
+            MarkupTool::Redact => "Drag over secrets · Black recommended for secrets",
+            MarkupTool::Text => "Click image to place label · Enter confirms · Esc cancels",
+        };
+        self.markup_shortcut_label.set_text(shortcut_hint);
+
+        let palette = effective_tool.map_or(&[][..], MarkupTool::palette);
+        let show_swatches = !palette.is_empty();
+        self.set_control_visible(&self.markup_swatch_row, show_swatches);
+        self.set_control_visible(&self.markup_swatch_sep, show_swatches);
+        let active_color = match effective_tool {
+            Some(MarkupTool::Highlight) => status.highlight_color,
+            Some(MarkupTool::Text) => status.text_color,
+            Some(
+                MarkupTool::Box
+                | MarkupTool::Arrow
+                | MarkupTool::Pen
+                | MarkupTool::Redact
+                | MarkupTool::Select,
+            )
+            | None => status.color,
+        };
+        for (button, color) in self.markup_color_btns.iter().zip(ALL_COLORS) {
+            let visible = palette.contains(&color);
+            self.set_control_visible(button, visible);
+            if visible {
+                button.set_active(active_color == color);
+            }
+        }
+
+        let is_redact = effective_tool == Some(MarkupTool::Redact);
+        let is_highlight = effective_tool == Some(MarkupTool::Highlight);
+        let is_box = effective_tool == Some(MarkupTool::Box);
+        let is_text = effective_tool == Some(MarkupTool::Text);
+
+        self.set_control_visible(
+            &self.markup_size_box,
+            !is_redact && effective_tool.is_some(),
+        );
+        self.set_control_visible(&self.markup_size_btns[0], !is_highlight);
+        for (button, size) in self.markup_size_btns.iter().zip(MarkupStrokeSize::ALL) {
+            button.set_active(status.stroke_size == size);
+        }
+
+        self.set_control_visible(&self.markup_box_style_sep, is_box);
+        self.set_control_visible(&self.markup_box_style_box, is_box);
+        self.markup_box_outline_btn
+            .set_active(status.box_style == MarkupBoxStyle::Outline);
+        self.markup_box_fill_btn
+            .set_active(status.box_style == MarkupBoxStyle::Fill);
+
+        let show_redact_strength = is_redact && status.redact_mode != MarkupRedactMode::Black;
+        self.set_control_visible(&self.markup_redact_mode_box, is_redact);
+        self.set_control_visible(&self.markup_redact_str_sep, show_redact_strength);
+        self.set_control_visible(&self.markup_redact_str_box, show_redact_strength);
+        for (button, mode) in self.markup_redact_mode_btns.iter().zip(ALL_REDACT_MODES) {
+            button.set_active(status.redact_mode == mode);
+        }
+        self.markup_redact_soft_btn
+            .set_active(status.redact_strength == MarkupRedactStrength::Soft);
+        self.markup_redact_strong_btn
+            .set_active(status.redact_strength == MarkupRedactStrength::Strong);
+
+        self.set_control_visible(&self.markup_text_style_sep, is_text);
+        self.set_control_visible(&self.markup_text_style_box, is_text);
+        self.markup_text_pill_btn
+            .set_active(status.text_style == MarkupTextStyle::Pill);
+        self.markup_text_plain_btn
+            .set_active(status.text_style == MarkupTextStyle::Plain);
+
+        self.sync_markup_copy_style();
+
+        self.updating_markup_style.set(false);
+    }
+
+    fn sync_markup_copy_style(&self) {
+        let can_copy = (self
+            .view
+            .markup_status()
+            .is_some_and(|status| status.shape_count > 0)
+            || self.has_pending_markup_text())
+            && !self.view.markup_has_draft();
+        if can_copy {
+            self.markup_copy_split.remove_css_class("empty");
+        } else {
+            self.markup_copy_split.add_css_class("empty");
+        }
+    }
+
+    fn switch_markup_tool(&self, tool: MarkupTool) {
+        if tool != MarkupTool::Text
+            && self.markup_text_anchor.get().is_some()
+            && !self.commit_text_entry()
+        {
+            if let Some(status) = self.view.markup_status() {
+                self.sync_markup_controls(status);
+            }
+            return;
+        }
+        self.view.set_markup_tool(tool);
+    }
+
+    fn open_text_entry(&self, widget_x: f64, widget_y: f64, anchor: MarkupPoint) {
+        if self.markup_text_anchor.get().is_some() && !self.commit_text_entry() {
+            return;
+        }
+        self.markup_text_anchor.set(Some(anchor));
+        self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
+        let max_x = (self.view.width() - 220).max(12);
+        let max_y = (self.view.height() - 160).max(12);
+        // Scale offset to the active text size so large labels stay visible above/below the entry.
+        let size_factor = self
+            .view
+            .markup_status()
+            .map_or(1.0, |status| status.stroke_size.scale_factor());
+        let label_clearance = (38.0 * size_factor).clamp(38.0, 96.0);
+        let target_y = if widget_y + label_clearance + 46.0 > f64::from(max_y) {
+            widget_y - 46.0
+        } else {
+            widget_y + label_clearance
+        };
+        self.markup_text_entry
+            .set_margin_start((widget_x.round() as i32).clamp(12, max_x));
+        self.markup_text_entry
+            .set_margin_top((target_y.round() as i32).clamp(12, max_y));
+        self.markup_text_entry.set_visible(true);
+        self.markup_text_entry.grab_focus();
+    }
+
+    fn has_pending_markup_text(&self) -> bool {
+        self.markup_text_anchor.get().is_some() && !self.markup_text_entry.text().trim().is_empty()
+    }
+
+    fn commit_text_entry(&self) -> bool {
+        let Some(anchor) = self.markup_text_anchor.get() else {
+            self.markup_text_entry.set_visible(false);
+            return true;
+        };
+        let text = self.markup_text_entry.text().to_string();
+        if text.trim().is_empty() {
+            self.markup_text_anchor.set(None);
+            self.markup_text_entry.set_visible(false);
+            self.markup_text_entry.set_text("");
+            self.view.set_markup_preview_text(None);
+            self.view.grab_focus();
+            return true;
+        }
+        if !self.view.add_markup_text(anchor, text) {
+            self.markup_text_entry.grab_focus();
+            return false;
+        }
+        self.markup_text_anchor.set(None);
+        self.markup_text_entry.set_visible(false);
+        self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
+        self.view.grab_focus();
+        true
+    }
+
+    fn cancel_text_entry(&self) -> bool {
+        let was_open = WidgetExt::is_visible(&self.markup_text_entry);
+        self.markup_text_anchor.set(None);
+        self.markup_text_entry.set_visible(false);
+        self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
+        if was_open {
+            self.view.grab_focus();
+        }
+        was_open
+    }
+
     /// Swap the viewing controls for the transient clipboard-only markup mode.
     fn toggle_markup(self: &Rc<Self>) {
+        self.cancel_text_entry();
         if self.view.cancel_markup() {
             self.update_control_mode();
             self.update_save_enabled();
@@ -1954,16 +2235,22 @@ impl App {
         }
     }
 
-    fn copy_markup(self: &Rc<Self>) {
+    fn copy_markup(self: &Rc<Self>, close_after: bool) {
+        if self.markup_text_anchor.get().is_some() && !self.commit_text_entry() {
+            return;
+        }
         let started = std::time::Instant::now();
         match self.view.annotated_texture() {
             Ok(texture) => {
                 let (width, height) = (texture.width(), texture.height());
                 self.win.clipboard().set_texture(&texture);
-                self.view.cancel_markup();
-                self.update_control_mode();
-                self.update_save_enabled();
-                self.update_cursor();
+                if close_after {
+                    self.cancel_text_entry();
+                    self.view.cancel_markup();
+                    self.update_control_mode();
+                    self.update_save_enabled();
+                    self.update_cursor();
+                }
                 crate::applog!(
                     "markup: copied {}x{} in {:.1} ms",
                     width,
@@ -1974,6 +2261,67 @@ impl App {
             }
             Err(error) => self.show_toast(&error.to_string()),
         }
+    }
+
+    fn save_markup_copy(self: &Rc<Self>) {
+        if self.markup_text_anchor.get().is_some() && !self.commit_text_entry() {
+            return;
+        }
+        let texture = match self.view.annotated_texture() {
+            Ok(texture) => texture,
+            Err(error) => {
+                self.show_toast(&error.to_string());
+                return;
+            }
+        };
+        let suggested_name = self
+            .current_path()
+            .and_then(|path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| format!("{stem}-marked.png"))
+            })
+            .unwrap_or_else(|| "annotated.png".to_owned());
+        let dialog = gtk::FileDialog::builder()
+            .title("Save Annotated Copy")
+            .initial_name(&suggested_name)
+            .build();
+        if let Some(folder) = dialog_initial_folder_path(self.current_path().as_deref()) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
+        let png_filter = gtk::FileFilter::new();
+        png_filter.set_name(Some("PNG Image"));
+        png_filter.add_suffix("png");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&png_filter);
+        dialog.set_filters(Some(&filters));
+
+        let source_path = self.current_path();
+        let app = self.clone();
+        dialog.save(
+            Some(&self.win),
+            gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(file) => {
+                    let Some(path) = file.path() else {
+                        app.show_toast("Cannot save to that location");
+                        return;
+                    };
+                    if let Some(original) = source_path.as_deref()
+                        && same_file_destination(original, &path)
+                    {
+                        app.show_toast("Choose a new filename; original file is never overwritten");
+                        return;
+                    }
+                    match texture.save_to_png(&path) {
+                        Ok(()) => app.show_toast("Annotated copy saved"),
+                        Err(error) => app.show_toast(&format!("Save failed: {error}")),
+                    }
+                }
+                Err(error) if dialog_was_cancelled(&error) => {}
+                Err(error) => app.show_toast(&format!("Save failed: {error}")),
+            },
+        );
     }
 
     fn on_player_event(self: &Rc<Self>, event: player::Event) {
@@ -3507,7 +3855,8 @@ impl App {
             marking: self.view.is_marking_up(),
             markup_draft: self.view.markup_has_draft(),
             markup_shapes: markup.is_some_and(|status| status.shape_count > 0),
-            markup_can_copy: markup.is_some_and(|status| status.shape_count > 0)
+            markup_can_copy: (markup.is_some_and(|status| status.shape_count > 0)
+                || self.has_pending_markup_text())
                 && !self.view.markup_has_draft(),
             markup_can_undo: markup.is_some_and(|status| status.can_undo),
             can_save: self.can_save(),
@@ -3699,9 +4048,15 @@ impl App {
                 self.update_rotation_controls();
             }
             Command::ToggleMarkup => self.toggle_markup(),
-            Command::MarkupBox => self.view.set_markup_tool(MarkupTool::Box),
-            Command::MarkupArrow => self.view.set_markup_tool(MarkupTool::Arrow),
-            Command::CopyMarkup => self.copy_markup(),
+            Command::MarkupBox => self.switch_markup_tool(MarkupTool::Box),
+            Command::MarkupArrow => self.switch_markup_tool(MarkupTool::Arrow),
+            Command::MarkupPen => self.switch_markup_tool(MarkupTool::Pen),
+            Command::MarkupHighlight => self.switch_markup_tool(MarkupTool::Highlight),
+            Command::MarkupRedact => self.switch_markup_tool(MarkupTool::Redact),
+            Command::MarkupText => self.switch_markup_tool(MarkupTool::Text),
+            Command::CopyMarkup => self.copy_markup(false),
+            Command::CopyMarkupAndClose => self.copy_markup(true),
+            Command::SaveMarkupCopy => self.save_markup_copy(),
             Command::ClearMarkup => {
                 self.view.clear_markup();
             }
@@ -3725,6 +4080,7 @@ impl App {
                 self.update_undo_enabled();
             }
             Command::CancelMarkup => {
+                self.cancel_text_entry();
                 self.view.cancel_markup();
                 self.update_control_mode();
                 self.update_save_enabled();
@@ -4110,6 +4466,29 @@ fn dialog_was_cancelled(error: &glib::Error) -> bool {
     error.matches(gtk::DialogError::Cancelled)
         || error.matches(gtk::DialogError::Dismissed)
         || error.matches(gio::IOErrorEnum::Cancelled)
+}
+
+fn same_file_destination(original: &Path, candidate: &Path) -> bool {
+    if original == candidate {
+        return true;
+    }
+    if let (Ok(orig_canon), Ok(cand_canon)) = (original.canonicalize(), candidate.canonicalize())
+        && orig_canon == cand_canon
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(orig_meta), Ok(cand_meta)) =
+            (std::fs::metadata(original), std::fs::metadata(candidate))
+            && orig_meta.dev() == cand_meta.dev()
+            && orig_meta.ino() == cand_meta.ino()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn dialog_initial_folder_path(current: Option<&Path>) -> Option<PathBuf> {
@@ -5045,6 +5424,21 @@ mod tests {
     }
 
     #[test]
+    fn save_copy_rejects_original_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("photo.png");
+        let other = dir.path().join("photo-marked.png");
+        let hardlink = dir.path().join("alias.png");
+        std::fs::write(&original, b"png").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::hard_link(&original, &hardlink).unwrap();
+
+        assert!(super::same_file_destination(&original, &original));
+        assert!(super::same_file_destination(&original, &hardlink));
+        assert!(!super::same_file_destination(&original, &other));
+    }
+
+    #[test]
     fn open_choosers_start_from_the_current_folder() {
         let (dir, _) = folder_of("chooser-folder", &["photo.jpg"]);
         assert_eq!(
@@ -5346,8 +5740,12 @@ mod tests {
         // of their own, and still bindable by name (FR-8.2). Anything
         // else without a binding is unreachable by keyboard (FR-6.5) and
         // would show up in the cheat sheet with a blank key column.
-        const REACHED_CONTEXTUALLY: &[Action] =
-            &[Action::VolumeUp, Action::VolumeDown, Action::SubtitleOpen];
+        const REACHED_CONTEXTUALLY: &[Action] = &[
+            Action::VolumeUp,
+            Action::VolumeDown,
+            Action::SubtitleOpen,
+            Action::MarkupRedact,
+        ];
 
         for (action, description) in Action::CONFIGURABLE {
             assert!(
