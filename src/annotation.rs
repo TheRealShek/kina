@@ -991,6 +991,26 @@ fn shape_tool(kind: &ShapeKind) -> Tool {
     }
 }
 
+fn measure_text_extents(text: &str, font_px: f64) -> (f64, f64, f64, f64) {
+    // Returns (width, height, x_bearing, y_bearing) matching Cairo's bold Sans layout.
+    if let Ok(surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
+        && let Ok(cr) = cairo::Context::new(&surface)
+    {
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(font_px);
+        if let Ok(extents) = cr.text_extents(text) {
+            return (
+                extents.width(),
+                extents.height(),
+                extents.x_bearing(),
+                extents.y_bearing(),
+            );
+        }
+    }
+    let width = (text.chars().count().max(1) as f64) * font_px * 0.62;
+    (width, font_px * 1.15, 0.0, -font_px * 0.9)
+}
+
 fn shape_bounds(shape: &Shape, source_size: (f64, f64)) -> (f64, f64, f64, f64) {
     let source_min_dim = source_size.0.min(source_size.1).max(1.0);
     match &shape.kind {
@@ -1022,10 +1042,11 @@ fn shape_bounds(shape: &Shape, source_size: (f64, f64)) -> (f64, f64, f64, f64) 
         ShapeKind::Text { anchor, text, .. } => {
             let font_px =
                 (source_min_dim * 0.032).clamp(16.0, 56.0) * shape.stroke_size.scale_factor();
+            let (tw, th, _, _) = measure_text_extents(text, font_px);
             let pad_x = font_px * 0.45;
             let pad_y = font_px * 0.28;
-            let width = (text.chars().count().max(1) as f64) * font_px * 0.62 + pad_x * 2.0;
-            let height = font_px * 1.25 + pad_y * 2.0;
+            let width = tw + pad_x * 2.0;
+            let height = th + pad_y * 2.0;
             let max_x = (source_size.0 - width + pad_x).max(pad_x);
             let max_y = (source_size.1 - height + pad_y).max(pad_y);
             let x = anchor.x.clamp(pad_x, max_x) - pad_x;
@@ -1052,7 +1073,15 @@ fn shape_hit(shape: &Shape, point: Point, source_size: (f64, f64), pad: f64) -> 
     let source_min_dim = source_size.0.min(source_size.1).max(1.0);
     let base_stroke = (source_min_dim * 0.005).clamp(4.0, 16.0) * shape.stroke_size.scale_factor();
     match &shape.kind {
-        ShapeKind::Box { start, end, .. } | ShapeKind::Redact { start, end, .. } => {
+        ShapeKind::Box { start, end, .. } => {
+            let box_pad = pad + base_stroke * 0.5;
+            let x0 = start.x.min(end.x) - box_pad;
+            let y0 = start.y.min(end.y) - box_pad;
+            let x1 = start.x.max(end.x) + box_pad;
+            let y1 = start.y.max(end.y) + box_pad;
+            point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1
+        }
+        ShapeKind::Redact { start, end, .. } => {
             let x0 = start.x.min(end.x) - pad;
             let y0 = start.y.min(end.y) - pad;
             let x1 = start.x.max(end.x) + pad;
@@ -1126,7 +1155,14 @@ fn translate_shape(shape: &mut Shape, dx: f64, dy: f64, source_size: (f64, f64))
             }
         }
         ShapeKind::Text { anchor, .. } => {
-            shift(anchor);
+            let source_min_dim = source_size.0.min(source_size.1).max(1.0);
+            let font_px =
+                (source_min_dim * 0.032).clamp(16.0, 56.0) * shape.stroke_size.scale_factor();
+            let pad_x = font_px * 0.45;
+            let pad_y = font_px * 0.28;
+            // Re-anchor to the clamped origin before shifting so edge labels have no dead zone.
+            anchor.x = x0 + pad_x + clamped_dx;
+            anchor.y = y0 + pad_y + clamped_dy;
         }
     }
 }
