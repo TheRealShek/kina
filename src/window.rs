@@ -1335,8 +1335,8 @@ impl App {
     }
 
     fn update_subtitles(&self, snapshot: SubtitleSnapshot) {
-        let subtitle_active = !matches!(snapshot.choice, SubtitleChoice::Off)
-            && snapshot.active_label.is_some();
+        let subtitle_active =
+            !matches!(snapshot.choice, SubtitleChoice::Off) && snapshot.active_label.is_some();
         self.tracks_subtitle_active.set(subtitle_active);
         self.update_tracks_indicator();
         rebuild_subtitle_menu(&self.subtitle_menu, &snapshot);
@@ -1690,11 +1690,7 @@ impl App {
     }
 
     fn sync_volume_controls(&self, volume: f64, muted: bool) {
-        let percent = if muted {
-            0.0
-        } else {
-            (volume * 100.0).round()
-        };
+        let percent = if muted { 0.0 } else { (volume * 100.0).round() };
         self.updating_volume_scale.set(true);
         self.volume_scale.set_value(percent);
         self.updating_volume_scale.set(false);
@@ -4106,11 +4102,10 @@ mod tests {
         Action, Arrival, Direction, SEEK_STEP_SECONDS, SKIP_BUDGET, adjacent_playback_rate,
         cache_budget_bytes, chrome_is_held, dialog_initial_folder_path, dialog_was_cancelled,
         excluded_path_message, format_playback_rate, format_speed_pill, format_time,
-        initial_media_size,
-        looks_like_subtitle, position_text, rebuild_audio_context, rebuild_audio_menu,
-        rebuild_markup_context, rebuild_subtitle_context, rebuild_subtitle_menu, resize_edge_at,
-        save_control_visible, skip_target, supported_media_extensions, svg_render_dimension,
-        window_dimension,
+        initial_media_size, looks_like_subtitle, position_text, rebuild_audio_context,
+        rebuild_audio_menu, rebuild_markup_context, rebuild_subtitle_context,
+        rebuild_subtitle_menu, resize_edge_at, save_control_visible, skip_target,
+        supported_media_extensions, svg_render_dimension, window_dimension,
     };
 
     use super::assembly::playback_speed_menu;
