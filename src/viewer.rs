@@ -748,15 +748,14 @@ impl ImageView {
     pub(crate) fn start_markup(&self) -> bool {
         self.cancel_pan();
         let mut st = self.state();
-        let Some(texture) = st
+        if !st
             .paintable
             .as_ref()
-            .and_then(|p| p.downcast_ref::<gtk::gdk::Texture>())
-        else {
+            .is_some_and(|p| p.is::<gtk::gdk::Texture>())
+        {
             return false;
-        };
-        let source_pixels = SourcePixels::from_texture(texture);
-        st.annotation = Some(Session::with_source_pixels(source_pixels));
+        }
+        st.annotation = Some(Session::default());
         let status = st.annotation.as_ref().map(Session::status);
         drop(st);
         self.queue_draw();
@@ -764,6 +763,28 @@ impl ImageView {
             self.emit_annotation_changed(status);
         }
         true
+    }
+
+    fn ensure_markup_source_pixels(&self) {
+        let texture = {
+            let st = self.imp().state.borrow();
+            let Some(session) = st.annotation.as_ref() else {
+                return;
+            };
+            if !session.needs_source_pixels() {
+                return;
+            }
+            st.paintable
+                .as_ref()
+                .and_then(|p| p.downcast_ref::<gtk::gdk::Texture>())
+                .cloned()
+        };
+        if let Some(texture) = texture
+            && let Some(pixels) = SourcePixels::from_texture(&texture)
+            && let Some(session) = self.state().annotation.as_mut()
+        {
+            session.set_source_pixels(pixels);
+        }
     }
 
     pub(crate) fn cancel_markup(&self) -> bool {
@@ -810,6 +831,7 @@ impl ImageView {
 
     pub(crate) fn set_markup_tool(&self, tool: Tool) {
         self.update_markup_session(|session| session.set_tool(tool));
+        self.ensure_markup_source_pixels();
     }
 
     pub(crate) fn set_markup_color(&self, color: InkColor) {
@@ -836,6 +858,7 @@ impl ImageView {
 
     pub(crate) fn set_markup_redact_mode(&self, mode: RedactMode) {
         self.update_markup_session(|session| session.set_redact_mode(mode));
+        self.ensure_markup_source_pixels();
     }
 
     pub(crate) fn set_markup_redact_strength(&self, strength: RedactStrength) {
@@ -1212,6 +1235,7 @@ impl ImageView {
                     view.emit_text_place_requested(x, y, point);
                     return;
                 }
+                view.ensure_markup_source_pixels();
                 let began = view
                     .state()
                     .annotation

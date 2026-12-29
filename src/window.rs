@@ -1788,6 +1788,9 @@ impl App {
         self.set_control_visible(&self.markup_separator, markup_available);
         self.markup_hint_revealer.set_reveal_child(false);
         self.markup_inspector_revealer.set_reveal_child(marking);
+        if !marking {
+            self.cancel_text_entry();
+        }
         self.toast_revealer
             .set_margin_bottom(if marking { 126 } else { 76 });
         self.set_control_visible(&self.prev_btn, has_multiple && !marking);
@@ -1933,6 +1936,9 @@ impl App {
     }
 
     fn open_text_entry(&self, widget_x: f64, widget_y: f64, anchor: MarkupPoint) {
+        if self.markup_text_anchor.get().is_some() {
+            self.commit_text_entry();
+        }
         self.markup_text_anchor.set(Some(anchor));
         self.markup_text_entry.set_text("");
         let max_x = (self.view.width() - 220).max(12);
@@ -2005,6 +2011,9 @@ impl App {
     }
 
     fn copy_markup(self: &Rc<Self>, close_after: bool) {
+        if self.markup_text_anchor.get().is_some() {
+            self.commit_text_entry();
+        }
         let started = std::time::Instant::now();
         match self.view.annotated_texture() {
             Ok(texture) => {
@@ -2029,6 +2038,9 @@ impl App {
     }
 
     fn save_markup_copy(self: &Rc<Self>) {
+        if self.markup_text_anchor.get().is_some() {
+            self.commit_text_entry();
+        }
         let texture = match self.view.annotated_texture() {
             Ok(texture) => texture,
             Err(error) => {
@@ -2058,6 +2070,7 @@ impl App {
         filters.append(&png_filter);
         dialog.set_filters(Some(&filters));
 
+        let source_path = self.current_path();
         let app = self.clone();
         dialog.save(Some(&self.win), gio::Cancellable::NONE, move |result| {
             match result {
@@ -2066,6 +2079,12 @@ impl App {
                         app.show_toast("Cannot save to that location");
                         return;
                     };
+                    if let Some(original) = source_path.as_deref()
+                        && same_file_destination(original, &path)
+                    {
+                        app.show_toast("Choose a new filename; original file is never overwritten");
+                        return;
+                    }
                     match texture.save_to_png(&path) {
                         Ok(()) => app.show_toast("Annotated copy saved"),
                         Err(error) => app.show_toast(&format!("Save failed: {error}")),
@@ -3743,6 +3762,7 @@ impl App {
                 self.update_undo_enabled();
             }
             Command::CancelMarkup => {
+                self.cancel_text_entry();
                 self.view.cancel_markup();
                 self.update_control_mode();
                 self.show_chrome();
@@ -4115,6 +4135,28 @@ fn dialog_was_cancelled(error: &glib::Error) -> bool {
     error.matches(gtk::DialogError::Cancelled)
         || error.matches(gtk::DialogError::Dismissed)
         || error.matches(gio::IOErrorEnum::Cancelled)
+}
+
+fn same_file_destination(original: &Path, candidate: &Path) -> bool {
+    if original == candidate {
+        return true;
+    }
+    if let (Ok(orig_canon), Ok(cand_canon)) = (original.canonicalize(), candidate.canonicalize())
+        && orig_canon == cand_canon
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(orig_meta), Ok(cand_meta)) = (std::fs::metadata(original), std::fs::metadata(candidate))
+            && orig_meta.dev() == cand_meta.dev()
+            && orig_meta.ino() == cand_meta.ino()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn dialog_initial_folder_path(current: Option<&Path>) -> Option<PathBuf> {
@@ -5012,6 +5054,21 @@ mod tests {
         let files = value.get::<gtk4::gdk::FileList>().unwrap().files();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path(), Some(PathBuf::from("/tmp/subtitle.srt")));
+    }
+
+    #[test]
+    fn save_copy_rejects_original_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("photo.png");
+        let other = dir.path().join("photo-marked.png");
+        let hardlink = dir.path().join("alias.png");
+        std::fs::write(&original, b"png").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::hard_link(&original, &hardlink).unwrap();
+
+        assert!(super::same_file_destination(&original, &original));
+        assert!(super::same_file_destination(&original, &hardlink));
+        assert!(!super::same_file_destination(&original, &other));
     }
 
     #[test]

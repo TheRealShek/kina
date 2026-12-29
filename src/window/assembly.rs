@@ -1080,13 +1080,24 @@ impl App {
                         app.cancel_text_entry();
                         return glib::Propagation::Stop;
                     }
-                    if controller.forward(&app.markup_text_entry) {
-                        app.forwarded_key_targets.borrow_mut().insert(
-                            keycode,
-                            app.markup_text_entry.upcast_ref::<gtk::Widget>().downgrade(),
-                        );
+                    if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+                        app.commit_text_entry();
                         return glib::Propagation::Stop;
                     }
+                    // Forward to the actual focused internal GtkText widget rather than
+                    // the outer GtkEntry wrapper, and never fall through to markup shortcuts.
+                    let target = RootExt::focus(&app.win)
+                        .filter(|widget| {
+                            widget == app.markup_text_entry.upcast_ref::<gtk::Widget>()
+                                || widget.is_ancestor(&app.markup_text_entry)
+                        })
+                        .unwrap_or_else(|| app.markup_text_entry.clone().upcast());
+                    if controller.forward(&target) {
+                        app.forwarded_key_targets
+                            .borrow_mut()
+                            .insert(keycode, target.downgrade());
+                    }
+                    return glib::Propagation::Stop;
                 }
                 let plain_key = !mods.intersects(
                     gdk::ModifierType::CONTROL_MASK
@@ -1094,36 +1105,37 @@ impl App {
                         | gdk::ModifierType::SUPER_MASK,
                 );
                 if app.view.is_marking_up() && plain_key {
+                    let is_user_bound = |accel: &str| app.cfg.binds.contains_key(accel);
                     match key {
-                        gdk::Key::r | gdk::Key::R => {
+                        gdk::Key::r | gdk::Key::R if !is_user_bound("r") => {
                             app.view.set_markup_tool(MarkupTool::Redact);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::bracketleft => {
+                        gdk::Key::bracketleft if !is_user_bound("bracketleft") => {
                             app.view.step_markup_stroke_size(-1);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::bracketright => {
+                        gdk::Key::bracketright if !is_user_bound("bracketright") => {
                             app.view.step_markup_stroke_size(1);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::_1 => {
+                        gdk::Key::_1 if !is_user_bound("1") => {
                             app.view.set_markup_palette_index(0);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::_2 => {
+                        gdk::Key::_2 if !is_user_bound("2") => {
                             app.view.set_markup_palette_index(1);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::_3 => {
+                        gdk::Key::_3 if !is_user_bound("3") => {
                             app.view.set_markup_palette_index(2);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::_4 => {
+                        gdk::Key::_4 if !is_user_bound("4") => {
                             app.view.set_markup_palette_index(3);
                             return glib::Propagation::Stop;
                         }
-                        gdk::Key::_5 => {
+                        gdk::Key::_5 if !is_user_bound("5") => {
                             app.view.set_markup_palette_index(4);
                             return glib::Propagation::Stop;
                         }
