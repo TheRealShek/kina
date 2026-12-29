@@ -1,9 +1,11 @@
 //! Transient Quick Markup model and drawing primitives (FR-11).
 //!
 //! Shapes live in decoded-image pixel coordinates. The viewer supplies
-//! the display scale when previewing them, while clipboard composition
+//! the display scale when previewing them, while clipboard/file export
 //! draws the same geometry at scale 1. Nothing in this module persists
 //! annotations or owns window actions.
+
+use std::sync::Arc;
 
 use gtk4 as gtk;
 
@@ -13,11 +15,171 @@ use gtk::{cairo, graphene};
 pub(crate) const MAX_SHAPES: usize = 128;
 const MAX_UNDO_OPERATIONS: usize = 256;
 const MAX_RETAINED_SHAPES: usize = MAX_SHAPES * 2;
+const MAX_PEN_POINTS: usize = 2048;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Tool {
+    #[default]
     Box,
     Arrow,
+    Pen,
+    Highlight,
+    Redact,
+    Text,
+}
+
+impl Tool {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Box => "BOX",
+            Self::Arrow => "ARROW",
+            Self::Pen => "PEN",
+            Self::Highlight => "HIGHLIGHT",
+            Self::Redact => "REDACT",
+            Self::Text => "TEXT",
+        }
+    }
+
+    pub(crate) fn palette(self) -> &'static [InkColor] {
+        match self {
+            Self::Box | Self::Arrow | Self::Pen => &InkColor::DRAW_PALETTE,
+            Self::Highlight => &InkColor::HIGHLIGHT_PALETTE,
+            Self::Text => &InkColor::TEXT_PALETTE,
+            Self::Redact => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InkColor {
+    #[default]
+    Red,
+    Yellow,
+    Green,
+    Pink,
+    Blue,
+    White,
+    Ink,
+}
+
+impl InkColor {
+    pub(crate) const DRAW_PALETTE: [Self; 5] =
+        [Self::Red, Self::Yellow, Self::Green, Self::Blue, Self::Ink];
+    pub(crate) const HIGHLIGHT_PALETTE: [Self; 4] =
+        [Self::Yellow, Self::Green, Self::Pink, Self::Blue];
+    pub(crate) const TEXT_PALETTE: [Self; 4] = [Self::Red, Self::Yellow, Self::White, Self::Ink];
+
+    pub(crate) const fn rgb(self) -> (f64, f64, f64) {
+        match self {
+            Self::Red => (0.937, 0.267, 0.267),    // #ef4444
+            Self::Yellow => (0.980, 0.800, 0.082), // #facc15
+            Self::Green => (0.133, 0.773, 0.369),  // #22c55e
+            Self::Pink => (0.957, 0.447, 0.714),   // #f472b6
+            Self::Blue => (0.220, 0.741, 0.973),   // #38bdf8
+            Self::White => (1.0, 1.0, 1.0),        // #ffffff
+            Self::Ink => (0.059, 0.090, 0.165),    // #0f172a
+        }
+    }
+
+    pub(crate) const fn css_class(self) -> &'static str {
+        match self {
+            Self::Red => "swatch-red",
+            Self::Yellow => "swatch-yellow",
+            Self::Green => "swatch-green",
+            Self::Pink => "swatch-pink",
+            Self::Blue => "swatch-blue",
+            Self::White => "swatch-white",
+            Self::Ink => "swatch-ink",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Pink => "Pink",
+            Self::Blue => "Blue",
+            Self::White => "White",
+            Self::Ink => "Dark ink",
+        }
+    }
+
+    /// Approximate perceptual luminance in [0, 1] used for pill/halo contrast.
+    fn luminance(self) -> f64 {
+        let (r, g, b) = self.rgb();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StrokeSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl StrokeSize {
+    pub(crate) const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub(crate) const fn scale_factor(self) -> f64 {
+        match self {
+            Self::Small => 0.65,
+            Self::Medium => 1.0,
+            Self::Large => 1.55,
+        }
+    }
+
+    pub(crate) const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Small => "Thin stroke",
+            Self::Medium => "Medium stroke",
+            Self::Large => "Thick stroke",
+        }
+    }
+
+    pub(crate) fn step(self, delta: i8) -> Self {
+        let index = match self {
+            Self::Small => 0_i8,
+            Self::Medium => 1_i8,
+            Self::Large => 2_i8,
+        };
+        match (index + delta).clamp(0, 2) {
+            0 => Self::Small,
+            1 => Self::Medium,
+            _ => Self::Large,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BoxStyle {
+    #[default]
+    Outline,
+    Fill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RedactMode {
+    #[default]
+    Blur,
+    Pixel,
+    Black,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RedactStrength {
+    Soft,
+    #[default]
+    Strong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TextStyle {
+    #[default]
+    Pill,
+    Plain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,16 +194,54 @@ impl Point {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShapeKind {
+    Box {
+        start: Point,
+        end: Point,
+        style: BoxStyle,
+    },
+    Arrow {
+        start: Point,
+        end: Point,
+    },
+    Pen {
+        points: Vec<Point>,
+    },
+    Highlight {
+        points: Vec<Point>,
+    },
+    Redact {
+        start: Point,
+        end: Point,
+        mode: RedactMode,
+        strength: RedactStrength,
+    },
+    Text {
+        anchor: Point,
+        text: String,
+        style: TextStyle,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Shape {
-    pub tool: Tool,
-    pub start: Point,
-    pub end: Point,
+    pub color: InkColor,
+    pub stroke_size: StrokeSize,
+    pub kind: ShapeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Status {
     pub tool: Tool,
+    pub color: InkColor,
+    pub highlight_color: InkColor,
+    pub text_color: InkColor,
+    pub stroke_size: StrokeSize,
+    pub box_style: BoxStyle,
+    pub redact_mode: RedactMode,
+    pub redact_strength: RedactStrength,
+    pub text_style: TextStyle,
     pub shape_count: usize,
     pub can_undo: bool,
 }
@@ -52,13 +252,81 @@ pub(crate) enum CommitResult {
     TooSmall,
 }
 
+/// Snapshot of straight-alpha RGBA source pixels used by Blur and Pixel redaction.
+#[derive(Clone)]
+pub(crate) struct SourcePixels {
+    width: usize,
+    height: usize,
+    stride: usize,
+    rgba: Arc<Vec<u8>>,
+}
+
+impl SourcePixels {
+    pub(crate) fn from_texture(texture: &gtk::gdk::Texture) -> Option<Self> {
+        let width = usize::try_from(texture.width()).ok()?;
+        let height = usize::try_from(texture.height()).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut downloader = gtk::gdk::TextureDownloader::new(texture);
+        downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
+        let (bytes, stride) = downloader.download_bytes();
+        let required = stride.checked_mul(height)?;
+        let rgba = bytes.to_vec();
+        if rgba.len() < required {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            stride,
+            rgba: Arc::new(rgba),
+        })
+    }
+
+    #[cfg(test)]
+    fn solid(width: usize, height: usize, color: [u8; 4]) -> Self {
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&color);
+        }
+        Self {
+            width,
+            height,
+            stride: width * 4,
+            rgba: Arc::new(rgba),
+        }
+    }
+
+    fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
+        let cx = x.min(self.width - 1);
+        let cy = y.min(self.height - 1);
+        let idx = cy * self.stride + cx * 4;
+        [
+            self.rgba[idx],
+            self.rgba[idx + 1],
+            self.rgba[idx + 2],
+            self.rgba[idx + 3],
+        ]
+    }
+}
+
 /// Bounded Quick Markup editing state for the active image, keeping undo history in memory only.
 #[derive(Clone)]
 pub(crate) struct Session {
     tool: Tool,
+    color: InkColor,
+    highlight_color: InkColor,
+    text_color: InkColor,
+    stroke_size: StrokeSize,
+    box_style: BoxStyle,
+    redact_mode: RedactMode,
+    redact_strength: RedactStrength,
+    text_style: TextStyle,
     shapes: Vec<Shape>,
     draft: Option<Shape>,
     undo: Vec<UndoEdit>,
+    source_pixels: Option<SourcePixels>,
 }
 
 #[derive(Clone)]
@@ -71,19 +339,51 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             tool: Tool::Box,
+            color: InkColor::Red,
+            highlight_color: InkColor::Yellow,
+            text_color: InkColor::Red,
+            stroke_size: StrokeSize::Medium,
+            box_style: BoxStyle::Outline,
+            redact_mode: RedactMode::Blur,
+            redact_strength: RedactStrength::Strong,
+            text_style: TextStyle::Pill,
             shapes: Vec::new(),
             draft: None,
             undo: Vec::new(),
+            source_pixels: None,
         }
     }
 }
 
 impl Session {
+    pub(crate) fn with_source_pixels(source_pixels: Option<SourcePixels>) -> Self {
+        Self {
+            source_pixels,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn status(&self) -> Status {
         Status {
             tool: self.tool,
+            color: self.color,
+            highlight_color: self.highlight_color,
+            text_color: self.text_color,
+            stroke_size: self.stroke_size,
+            box_style: self.box_style,
+            redact_mode: self.redact_mode,
+            redact_strength: self.redact_strength,
+            text_style: self.text_style,
             shape_count: self.shapes.len(),
             can_undo: self.draft.is_some() || !self.undo.is_empty(),
+        }
+    }
+
+    pub(crate) fn active_color(&self) -> InkColor {
+        match self.tool {
+            Tool::Highlight => self.highlight_color,
+            Tool::Text => self.text_color,
+            Tool::Box | Tool::Arrow | Tool::Pen | Tool::Redact => self.color,
         }
     }
 
@@ -92,21 +392,105 @@ impl Session {
         self.draft = None;
     }
 
+    pub(crate) fn set_color(&mut self, color: InkColor) {
+        match self.tool {
+            Tool::Highlight => self.highlight_color = color,
+            Tool::Text => self.text_color = color,
+            Tool::Box | Tool::Arrow | Tool::Pen => self.color = color,
+            Tool::Redact => {}
+        }
+    }
+
+    pub(crate) fn set_palette_index(&mut self, index: usize) -> bool {
+        let Some(&color) = self.tool.palette().get(index) else {
+            return false;
+        };
+        self.set_color(color);
+        true
+    }
+
+    pub(crate) fn set_stroke_size(&mut self, stroke_size: StrokeSize) {
+        self.stroke_size = stroke_size;
+    }
+
+    pub(crate) fn step_stroke_size(&mut self, delta: i8) {
+        self.stroke_size = self.stroke_size.step(delta);
+    }
+
+    pub(crate) fn set_box_style(&mut self, box_style: BoxStyle) {
+        self.box_style = box_style;
+    }
+
+    pub(crate) fn set_redact_mode(&mut self, mode: RedactMode) {
+        self.redact_mode = mode;
+    }
+
+    pub(crate) fn set_redact_strength(&mut self, strength: RedactStrength) {
+        self.redact_strength = strength;
+    }
+
+    pub(crate) fn set_text_style(&mut self, style: TextStyle) {
+        self.text_style = style;
+    }
+
     pub(crate) fn begin(&mut self, point: Point) -> bool {
         if self.shapes.len() >= MAX_SHAPES {
             return false;
         }
+        let kind = match self.tool {
+            Tool::Box => ShapeKind::Box {
+                start: point,
+                end: point,
+                style: self.box_style,
+            },
+            Tool::Arrow => ShapeKind::Arrow {
+                start: point,
+                end: point,
+            },
+            Tool::Pen => ShapeKind::Pen {
+                points: vec![point],
+            },
+            Tool::Highlight => ShapeKind::Highlight {
+                points: vec![point],
+            },
+            Tool::Redact => ShapeKind::Redact {
+                start: point,
+                end: point,
+                mode: self.redact_mode,
+                strength: self.redact_strength,
+            },
+            Tool::Text => return false,
+        };
         self.draft = Some(Shape {
-            tool: self.tool,
-            start: point,
-            end: point,
+            color: self.active_color(),
+            stroke_size: self.stroke_size,
+            kind,
         });
         true
     }
 
     pub(crate) fn update(&mut self, point: Point) {
-        if let Some(draft) = &mut self.draft {
-            draft.end = point;
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        match &mut draft.kind {
+            ShapeKind::Box { end, .. }
+            | ShapeKind::Arrow { end, .. }
+            | ShapeKind::Redact { end, .. } => {
+                *end = point;
+            }
+            ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
+                if points.len() >= MAX_PEN_POINTS {
+                    return;
+                }
+                if let Some(last) = points.last()
+                    && (point.x - last.x).hypot(point.y - last.y) < 1.2
+                {
+                    return;
+                }
+                points.push(point);
+            }
+            ShapeKind::Text { .. } => {}
         }
     }
 
@@ -114,12 +498,49 @@ impl Session {
         let Some(draft) = self.draft.take() else {
             return CommitResult::TooSmall;
         };
-        let dx = draft.end.x - draft.start.x;
-        let dy = draft.end.y - draft.start.y;
-        if dx.hypot(dy) < minimum_distance.max(0.0) {
+        let min_dist = minimum_distance.max(0.0);
+        let valid = match &draft.kind {
+            ShapeKind::Box { start, end, .. }
+            | ShapeKind::Arrow { start, end }
+            | ShapeKind::Redact { start, end, .. } => {
+                (end.x - start.x).hypot(end.y - start.y) >= min_dist
+            }
+            ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
+                points.len() >= 2
+                    && points
+                        .windows(2)
+                        .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+                        .sum::<f64>()
+                        >= min_dist
+            }
+            ShapeKind::Text { text, .. } => !text.trim().is_empty(),
+        };
+        if !valid {
             return CommitResult::TooSmall;
         }
         self.shapes.push(draft);
+        self.undo.push(UndoEdit::RemoveLast);
+        self.prune_undo();
+        CommitResult::Added
+    }
+
+    pub(crate) fn add_text(&mut self, anchor: Point, text: String) -> CommitResult {
+        if self.shapes.len() >= MAX_SHAPES {
+            return CommitResult::TooSmall;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return CommitResult::TooSmall;
+        }
+        self.shapes.push(Shape {
+            color: self.text_color,
+            stroke_size: self.stroke_size,
+            kind: ShapeKind::Text {
+                anchor,
+                text: trimmed.to_owned(),
+                style: self.text_style,
+            },
+        });
         self.undo.push(UndoEdit::RemoveLast);
         self.prune_undo();
         CommitResult::Added
@@ -204,63 +625,405 @@ pub(crate) fn append(
     );
     let cr = snapshot.append_cairo(&bounds);
     let source_stroke = (width.min(height) * 0.005).clamp(4.0, 16.0);
-    let stroke = (source_stroke * display_scale).max(2.0);
+    let base_stroke = (source_stroke * display_scale).max(2.0);
+    let min_dim = width.min(height);
     for shape in session.shapes(include_draft) {
-        draw_shape(&cr, *shape, display_scale, stroke);
+        let stroke = (base_stroke * shape.stroke_size.scale_factor()).max(1.5);
+        draw_shape(
+            &cr,
+            shape,
+            display_scale,
+            stroke,
+            min_dim,
+            session.source_pixels.as_ref(),
+        );
     }
 }
 
-fn draw_shape(cr: &cairo::Context, shape: Shape, scale: f64, stroke: f64) {
+fn draw_shape(
+    cr: &cairo::Context,
+    shape: &Shape,
+    scale: f64,
+    stroke: f64,
+    source_min_dim: f64,
+    source_pixels: Option<&SourcePixels>,
+) {
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
+    let (red, green, blue) = shape.color.rgb();
 
-    // The light under-stroke keeps the red readable over both dark and
-    // similarly coloured content without adding style controls to v1.
-    add_path(cr, shape, scale, stroke);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
-    cr.set_line_width(stroke + 3.0);
-    let _ = cr.stroke();
+    match &shape.kind {
+        ShapeKind::Box { start, end, style } => {
+            let x = (start.x.min(end.x)) * scale;
+            let y = (start.y.min(end.y)) * scale;
+            let w = (end.x - start.x).abs() * scale;
+            let h = (end.y - start.y).abs() * scale;
 
-    add_path(cr, shape, scale, stroke);
-    cr.set_source_rgb(1.0, 0.16, 0.12);
-    cr.set_line_width(stroke);
-    let _ = cr.stroke();
-}
+            if *style == BoxStyle::Fill {
+                cr.rectangle(x, y, w, h);
+                cr.set_source_rgba(red, green, blue, 0.18);
+                let _ = cr.fill();
+            }
 
-fn add_path(cr: &cairo::Context, shape: Shape, scale: f64, stroke: f64) {
-    let start = Point::new(shape.start.x * scale, shape.start.y * scale);
-    let end = Point::new(shape.end.x * scale, shape.end.y * scale);
-    match shape.tool {
-        Tool::Box => {
-            let x = start.x.min(end.x);
-            let y = start.y.min(end.y);
-            cr.rectangle(x, y, (end.x - start.x).abs(), (end.y - start.y).abs());
+            cr.rectangle(x, y, w, h);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+            cr.set_line_width(stroke + 3.0);
+            let _ = cr.stroke();
+
+            cr.rectangle(x, y, w, h);
+            cr.set_source_rgb(red, green, blue);
+            cr.set_line_width(stroke);
+            let _ = cr.stroke();
         }
-        Tool::Arrow => {
-            cr.move_to(start.x, start.y);
-            cr.line_to(end.x, end.y);
+        ShapeKind::Arrow { start, end } => {
+            let draw_arrow_path = |cr: &cairo::Context| {
+                let s = Point::new(start.x * scale, start.y * scale);
+                let e = Point::new(end.x * scale, end.y * scale);
+                cr.move_to(s.x, s.y);
+                cr.line_to(e.x, e.y);
 
-            let dx = end.x - start.x;
-            let dy = end.y - start.y;
-            let length = dx.hypot(dy);
-            if length <= f64::EPSILON {
+                let dx = e.x - s.x;
+                let dy = e.y - s.y;
+                let length = dx.hypot(dy);
+                if length <= f64::EPSILON {
+                    return;
+                }
+                let angle = dy.atan2(dx);
+                let head = (stroke * 4.5).min(length * 0.45);
+                let wing = std::f64::consts::FRAC_PI_6;
+                for direction in [
+                    angle + std::f64::consts::PI - wing,
+                    angle + std::f64::consts::PI + wing,
+                ] {
+                    cr.move_to(e.x, e.y);
+                    cr.line_to(e.x + head * direction.cos(), e.y + head * direction.sin());
+                }
+            };
+
+            draw_arrow_path(cr);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+            cr.set_line_width(stroke + 3.0);
+            let _ = cr.stroke();
+
+            draw_arrow_path(cr);
+            cr.set_source_rgb(red, green, blue);
+            cr.set_line_width(stroke);
+            let _ = cr.stroke();
+        }
+        ShapeKind::Pen { points } => {
+            if points.len() < 2 {
                 return;
             }
-            let angle = dy.atan2(dx);
-            let head = (stroke * 4.5).min(length * 0.45);
-            let wing = std::f64::consts::FRAC_PI_6;
-            for direction in [
-                angle + std::f64::consts::PI - wing,
-                angle + std::f64::consts::PI + wing,
-            ] {
-                cr.move_to(end.x, end.y);
-                cr.line_to(
-                    end.x + head * direction.cos(),
-                    end.y + head * direction.sin(),
-                );
+            trace_polyline(cr, points, scale);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.90);
+            cr.set_line_width(stroke + 2.5);
+            let _ = cr.stroke();
+
+            trace_polyline(cr, points, scale);
+            cr.set_source_rgb(red, green, blue);
+            cr.set_line_width(stroke);
+            let _ = cr.stroke();
+        }
+        ShapeKind::Highlight { points } => {
+            if points.len() < 2 {
+                return;
+            }
+            trace_polyline(cr, points, scale);
+            cr.set_line_cap(cairo::LineCap::Butt);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_source_rgba(red, green, blue, 0.42);
+            cr.set_line_width(stroke * 4.2);
+            let _ = cr.stroke();
+        }
+        ShapeKind::Redact {
+            start,
+            end,
+            mode,
+            strength,
+        } => {
+            draw_redact(
+                cr,
+                *start,
+                *end,
+                *mode,
+                *strength,
+                scale,
+                source_min_dim,
+                source_pixels,
+            );
+        }
+        ShapeKind::Text {
+            anchor,
+            text,
+            style,
+        } => {
+            draw_text(
+                cr,
+                *anchor,
+                text,
+                *style,
+                shape.color,
+                shape.stroke_size,
+                scale,
+                source_min_dim,
+            );
+        }
+    }
+}
+
+fn trace_polyline(cr: &cairo::Context, points: &[Point], scale: f64) {
+    let Some(first) = points.first() else {
+        return;
+    };
+    cr.move_to(first.x * scale, first.y * scale);
+    for point in &points[1..] {
+        cr.line_to(point.x * scale, point.y * scale);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_redact(
+    cr: &cairo::Context,
+    start: Point,
+    end: Point,
+    mode: RedactMode,
+    strength: RedactStrength,
+    scale: f64,
+    source_min_dim: f64,
+    source_pixels: Option<&SourcePixels>,
+) {
+    let sx0 = start.x.min(end.x).max(0.0);
+    let sy0 = start.y.min(end.y).max(0.0);
+    let sx1 = start.x.max(end.x).max(0.0);
+    let sy1 = start.y.max(end.y).max(0.0);
+    let sw = sx1 - sx0;
+    let sh = sy1 - sy0;
+    if sw < 1.0 || sh < 1.0 {
+        return;
+    }
+
+    let dx = sx0 * scale;
+    let dy = sy0 * scale;
+    let dw = sw * scale;
+    let dh = sh * scale;
+
+    if mode == RedactMode::Black || source_pixels.is_none() {
+        cr.rectangle(dx, dy, dw, dh);
+        cr.set_source_rgb(0.059, 0.090, 0.165);
+        let _ = cr.fill();
+        return;
+    }
+
+    let pixels = source_pixels.expect("checked above");
+    let x0 = (sx0.floor() as usize).min(pixels.width - 1);
+    let y0 = (sy0.floor() as usize).min(pixels.height - 1);
+    let x1 = (sx1.ceil() as usize).clamp(x0 + 1, pixels.width);
+    let y1 = (sy1.ceil() as usize).clamp(y0 + 1, pixels.height);
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+
+    match mode {
+        RedactMode::Black => unreachable!(),
+        RedactMode::Pixel => {
+            let block_frac = match strength {
+                RedactStrength::Soft => 0.012,
+                RedactStrength::Strong => 0.024,
+            };
+            let block = (source_min_dim * block_frac).round().clamp(5.0, 28.0) as usize;
+            let mut by = y0;
+            while by < y1 {
+                let by_end = (by + block).min(y1);
+                let mut bx = x0;
+                while bx < x1 {
+                    let bx_end = (bx + block).min(x1);
+                    let mut sum_r = 0_u64;
+                    let mut sum_g = 0_u64;
+                    let mut sum_b = 0_u64;
+                    let mut count = 0_u64;
+                    for py in by..by_end {
+                        for px in bx..bx_end {
+                            let [r, g, b, _] = pixels.pixel(px, py);
+                            sum_r += u64::from(r);
+                            sum_g += u64::from(g);
+                            sum_b += u64::from(b);
+                            count += 1;
+                        }
+                    }
+                    let count = count.max(1);
+                    cr.set_source_rgb(
+                        (sum_r / count) as f64 / 255.0,
+                        (sum_g / count) as f64 / 255.0,
+                        (sum_b / count) as f64 / 255.0,
+                    );
+                    cr.rectangle(
+                        bx as f64 * scale,
+                        by as f64 * scale,
+                        (bx_end - bx) as f64 * scale + 0.5,
+                        (by_end - by) as f64 * scale + 0.5,
+                    );
+                    let _ = cr.fill();
+                    bx = bx_end;
+                }
+                by = by_end;
+            }
+        }
+        RedactMode::Blur => {
+            let radius_frac = match strength {
+                RedactStrength::Soft => 0.010,
+                RedactStrength::Strong => 0.022,
+            };
+            let radius = (source_min_dim * radius_frac).round().clamp(4.0, 24.0) as usize;
+            let mut buf = vec![0_u8; rw * rh * 4];
+            for ry in 0..rh {
+                for rx in 0..rw {
+                    let [r, g, b, a] = pixels.pixel(x0 + rx, y0 + ry);
+                    let idx = (ry * rw + rx) * 4;
+                    buf[idx] = b;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = r;
+                    buf[idx + 3] = a;
+                }
+            }
+            box_blur_bgra(&mut buf, rw, rh, radius);
+            box_blur_bgra(&mut buf, rw, rh, radius);
+            if let Ok(surface) =
+                cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, rw as i32, rh as i32, (rw * 4) as i32)
+            {
+                let _ = cr.save();
+                cr.rectangle(dx, dy, dw, dh);
+                cr.clip();
+                cr.translate(x0 as f64 * scale, y0 as f64 * scale);
+                cr.scale(scale, scale);
+                let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                let _ = cr.paint();
+                let _ = cr.restore();
             }
         }
     }
+}
+
+fn box_blur_bgra(buf: &mut [u8], width: usize, height: usize, radius: usize) {
+    if width == 0 || height == 0 || radius == 0 {
+        return;
+    }
+    let mut temp = vec![0_u8; buf.len()];
+    let r_i = radius as isize;
+
+    // Horizontal pass.
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut sums = [0_u32; 4];
+            let mut count = 0_u32;
+            let x_start = (x as isize - r_i).max(0) as usize;
+            let x_end = (x + radius).min(width - 1);
+            for sx in x_start..=x_end {
+                let idx = (row + sx) * 4;
+                for c in 0..4 {
+                    sums[c] += u32::from(buf[idx + c]);
+                }
+                count += 1;
+            }
+            let out = (row + x) * 4;
+            for c in 0..4 {
+                temp[out + c] = (sums[c] / count) as u8;
+            }
+        }
+    }
+
+    // Vertical pass.
+    for y in 0..height {
+        let y_start = (y as isize - r_i).max(0) as usize;
+        let y_end = (y + radius).min(height - 1);
+        for x in 0..width {
+            let mut sums = [0_u32; 4];
+            let mut count = 0_u32;
+            for sy in y_start..=y_end {
+                let idx = (sy * width + x) * 4;
+                for c in 0..4 {
+                    sums[c] += u32::from(temp[idx + c]);
+                }
+                count += 1;
+            }
+            let out = (y * width + x) * 4;
+            for c in 0..4 {
+                buf[out + c] = (sums[c] / count) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    cr: &cairo::Context,
+    anchor: Point,
+    text: &str,
+    style: TextStyle,
+    color: InkColor,
+    size: StrokeSize,
+    scale: f64,
+    source_min_dim: f64,
+) {
+    let base_font = (source_min_dim * 0.032).clamp(16.0, 56.0) * size.scale_factor();
+    let font_px = (base_font * scale).max(11.0);
+    let x = anchor.x * scale;
+    let y = anchor.y * scale;
+    let (red, green, blue) = color.rgb();
+
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(font_px);
+    let Ok(extents) = cr.text_extents(text) else {
+        return;
+    };
+
+    let pad_x = font_px * 0.45;
+    let pad_y = font_px * 0.28;
+    let box_w = extents.width() + pad_x * 2.0;
+    let box_h = extents.height() + pad_y * 2.0;
+    let text_x = x - extents.x_bearing();
+    let text_y = y - extents.y_bearing();
+
+    match style {
+        TextStyle::Pill => {
+            rounded_rect(cr, x - pad_x, y - pad_y, box_w, box_h, font_px * 0.35);
+            if color.luminance() > 0.55 {
+                cr.set_source_rgba(0.059, 0.090, 0.165, 0.88);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+            }
+            let _ = cr.fill();
+
+            cr.move_to(text_x, text_y);
+            cr.set_source_rgb(red, green, blue);
+            let _ = cr.show_text(text);
+        }
+        TextStyle::Plain => {
+            cr.move_to(text_x, text_y);
+            cr.text_path(text);
+            if color.luminance() > 0.55 {
+                cr.set_source_rgba(0.059, 0.090, 0.165, 0.85);
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.90);
+            }
+            cr.set_line_width((font_px * 0.16).max(2.0));
+            let _ = cr.stroke();
+
+            cr.move_to(text_x, text_y);
+            cr.set_source_rgb(red, green, blue);
+            let _ = cr.show_text(text);
+        }
+    }
+}
+
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
+    let r = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + width - r, y + r, r, -pi / 2.0, 0.0);
+    cr.arc(x + width - r, y + height - r, r, 0.0, pi / 2.0);
+    cr.arc(x + r, y + height - r, r, pi / 2.0, pi);
+    cr.arc(x + r, y + r, r, pi, 3.0 * pi / 2.0);
+    cr.close_path();
 }
 
 #[cfg(test)]
@@ -327,26 +1090,134 @@ mod tests {
     }
 
     #[test]
-    fn both_tools_draw_visible_pixels() {
-        for tool in [Tool::Box, Tool::Arrow] {
-            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
-            let cr = cairo::Context::new(&surface).unwrap();
-            draw_shape(
-                &cr,
-                Shape {
-                    tool,
+    fn all_tools_draw_visible_pixels() {
+        let pixels = SourcePixels::solid(64, 64, [200, 100, 50, 255]);
+        let shapes = [
+            Shape {
+                color: InkColor::Blue,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Box {
+                    start: point(8.0, 8.0),
+                    end: point(54.0, 48.0),
+                    style: BoxStyle::Outline,
+                },
+            },
+            Shape {
+                color: InkColor::Red,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Arrow {
                     start: point(8.0, 8.0),
                     end: point(54.0, 48.0),
                 },
-                1.0,
-                4.0,
-            );
+            },
+            Shape {
+                color: InkColor::Green,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Pen {
+                    points: vec![point(8.0, 12.0), point(24.0, 32.0), point(50.0, 18.0)],
+                },
+            },
+            Shape {
+                color: InkColor::Yellow,
+                stroke_size: StrokeSize::Large,
+                kind: ShapeKind::Highlight {
+                    points: vec![point(8.0, 32.0), point(52.0, 32.0)],
+                },
+            },
+            Shape {
+                color: InkColor::Ink,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Redact {
+                    start: point(10.0, 10.0),
+                    end: point(46.0, 40.0),
+                    mode: RedactMode::Pixel,
+                    strength: RedactStrength::Strong,
+                },
+            },
+            Shape {
+                color: InkColor::Ink,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Redact {
+                    start: point(10.0, 10.0),
+                    end: point(46.0, 40.0),
+                    mode: RedactMode::Blur,
+                    strength: RedactStrength::Soft,
+                },
+            },
+            Shape {
+                color: InkColor::White,
+                stroke_size: StrokeSize::Medium,
+                kind: ShapeKind::Text {
+                    anchor: point(12.0, 20.0),
+                    text: "Hi".into(),
+                    style: TextStyle::Pill,
+                },
+            },
+        ];
+
+        for shape in &shapes {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            draw_shape(&cr, shape, 1.0, 4.0, 64.0, Some(&pixels));
             drop(cr);
             surface.flush();
             assert!(
                 surface.data().unwrap().iter().any(|byte| *byte != 0),
-                "{tool:?} should produce non-transparent pixels"
+                "{shape:?} should produce non-transparent pixels"
             );
         }
+    }
+
+    #[test]
+    fn style_changes_apply_to_new_shapes_only() {
+        let mut session = Session::default();
+        assert_eq!(session.status().color, InkColor::Red);
+        assert_eq!(session.status().stroke_size, StrokeSize::Medium);
+        assert_eq!(session.status().box_style, BoxStyle::Outline);
+
+        assert!(session.begin(point(2.0, 2.0)));
+        session.update(point(20.0, 20.0));
+        assert_eq!(session.commit(3.0), CommitResult::Added);
+
+        session.set_color(InkColor::Green);
+        session.set_stroke_size(StrokeSize::Large);
+        session.set_box_style(BoxStyle::Fill);
+        assert!(session.begin(point(4.0, 4.0)));
+        session.update(point(30.0, 30.0));
+        assert_eq!(session.commit(3.0), CommitResult::Added);
+
+        let shapes: Vec<_> = session.shapes(false).collect();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].color, InkColor::Red);
+        assert_eq!(shapes[0].stroke_size, StrokeSize::Medium);
+        assert!(matches!(
+            shapes[0].kind,
+            ShapeKind::Box {
+                style: BoxStyle::Outline,
+                ..
+            }
+        ));
+        assert_eq!(shapes[1].color, InkColor::Green);
+        assert_eq!(shapes[1].stroke_size, StrokeSize::Large);
+        assert!(matches!(
+            shapes[1].kind,
+            ShapeKind::Box {
+                style: BoxStyle::Fill,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tool_stays_selected_after_commit_for_repeated_use() {
+        let mut session = Session::default();
+        session.set_tool(Tool::Arrow);
+        for offset in [0.0, 20.0] {
+            assert!(session.begin(point(offset, offset)));
+            session.update(point(offset + 15.0, offset + 15.0));
+            assert_eq!(session.commit(3.0), CommitResult::Added);
+            assert_eq!(session.status().tool, Tool::Arrow);
+        }
+        assert_eq!(session.status().shape_count, 2);
     }
 }

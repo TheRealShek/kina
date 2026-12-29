@@ -77,18 +77,12 @@ impl App {
         control_bar.set_margin_start(12);
         control_bar.set_margin_end(12);
 
-        let markup_hint = gtk::Label::new(Some("Copies to clipboard · Original unchanged"));
-        markup_hint.add_css_class("osd-surface");
-        markup_hint.add_css_class("markup-hint");
-        markup_hint.set_halign(gtk::Align::Center);
-        let markup_hint_revealer = gtk::Revealer::builder()
-            .transition_type(gtk::RevealerTransitionType::SlideUp)
-            .transition_duration(260)
-            .reveal_child(false)
-            .halign(gtk::Align::Center)
-            .child(&markup_hint)
-            .build();
+        let (markup_hint_revealer, markup_status_label, markup_shortcut_label) =
+            build_markup_status_cue();
         control_bar.append(&markup_hint_revealer);
+
+        let inspector = build_markup_inspector();
+        control_bar.append(&inspector.revealer);
 
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.add_css_class("osd-surface");
@@ -189,9 +183,8 @@ impl App {
         let photo = build_photo_controls();
         normal_controls.append(&photo.container);
 
-        let (markup_controls, markup_controls_separator, markup_box_btn, markup_arrow_btn) =
-            build_markup_controls();
-        controls_stack.add_named(&markup_controls, Some("markup"));
+        let markup = build_markup_controls();
+        controls_stack.add_named(&markup.controls, Some("markup"));
 
         control_bar.set_visible(false);
         overlay.add_overlay(&control_bar);
@@ -207,6 +200,16 @@ impl App {
 
         let (toast_revealer, toast_label, toast_undo) = build_toast();
         overlay.add_overlay(&toast_revealer);
+
+        let markup_text_entry = gtk::Entry::new();
+        markup_text_entry.set_placeholder_text(Some("Label… (Enter confirms)"));
+        markup_text_entry.set_halign(gtk::Align::Start);
+        markup_text_entry.set_valign(gtk::Align::Start);
+        markup_text_entry.set_width_chars(18);
+        markup_text_entry.add_css_class("osd-surface");
+        markup_text_entry.add_css_class("markup-text-entry");
+        markup_text_entry.set_visible(false);
+        overlay.add_overlay(&markup_text_entry);
 
         win.set_child(Some(&overlay));
 
@@ -284,10 +287,36 @@ impl App {
             markup_separator: photo.markup_separator,
             markup_btn: photo.markup_btn,
             markup_hint_revealer,
-            markup_controls,
-            markup_controls_separator,
-            markup_box_btn,
-            markup_arrow_btn,
+            markup_status_label,
+            markup_shortcut_label,
+            markup_inspector_revealer: inspector.revealer,
+            markup_inspector_tool_label: inspector.tool_label,
+            markup_swatch_row: inspector.swatch_row,
+            markup_swatch_sep: inspector.swatch_sep,
+            markup_color_btns: inspector.color_btns.clone(),
+            markup_size_box: inspector.size_box,
+            markup_size_btns: inspector.size_btns.clone(),
+            markup_box_style_sep: inspector.box_style_sep,
+            markup_box_style_box: inspector.box_style_box,
+            markup_box_outline_btn: inspector.box_outline_btn.clone(),
+            markup_box_fill_btn: inspector.box_fill_btn.clone(),
+            markup_redact_mode_box: inspector.redact_mode_box,
+            markup_redact_mode_btns: inspector.redact_mode_btns.clone(),
+            markup_redact_str_sep: inspector.redact_str_sep,
+            markup_redact_str_box: inspector.redact_str_box,
+            markup_redact_soft_btn: inspector.redact_soft_btn.clone(),
+            markup_redact_strong_btn: inspector.redact_strong_btn.clone(),
+            markup_text_style_sep: inspector.text_style_sep,
+            markup_text_style_box: inspector.text_style_box,
+            markup_text_pill_btn: inspector.text_pill_btn.clone(),
+            markup_text_plain_btn: inspector.text_plain_btn.clone(),
+            markup_controls: markup.controls,
+            markup_controls_separator: markup.separator,
+            markup_tool_btns: markup.tool_btns.clone(),
+            markup_copy_split: markup.copy_split,
+            markup_text_entry,
+            markup_text_anchor: Cell::new(None),
+            updating_markup_style: Cell::new(false),
             transport,
             video_top_row,
             video_main_row,
@@ -360,7 +389,16 @@ impl App {
             markup_action: gio::SimpleAction::new(Action::Markup.name(), None),
             markup_box_action: gio::SimpleAction::new(Action::MarkupBox.name(), None),
             markup_arrow_action: gio::SimpleAction::new(Action::MarkupArrow.name(), None),
+            markup_pen_action: gio::SimpleAction::new(Action::MarkupPen.name(), None),
+            markup_highlight_action: gio::SimpleAction::new(Action::MarkupHighlight.name(), None),
+            markup_redact_action: gio::SimpleAction::new(Action::MarkupRedact.name(), None),
+            markup_text_action: gio::SimpleAction::new(Action::MarkupText.name(), None),
             markup_copy_action: gio::SimpleAction::new(Action::MarkupCopy.name(), None),
+            markup_copy_close_action: gio::SimpleAction::new(
+                Action::MarkupCopyAndClose.name(),
+                None,
+            ),
+            markup_save_copy_action: gio::SimpleAction::new(Action::MarkupSaveCopy.name(), None),
             markup_clear_action: gio::SimpleAction::new(Action::MarkupClear.name(), None),
             save_action: gio::SimpleAction::new(Action::Save.name(), None),
             undo_action: gio::SimpleAction::new(Action::Undo.name(), None),
@@ -377,9 +415,11 @@ impl App {
             &tracks_btn,
             &speed_btn,
             &volume_btn,
+            &markup.copy_menu_btn,
             &volume_scale,
             context_model,
         );
+        app.connect_markup_inspector_signals();
 
         app
     }
@@ -394,6 +434,7 @@ impl App {
         tracks_btn: &gtk::MenuButton,
         speed_btn: &gtk::MenuButton,
         volume_btn: &gtk::MenuButton,
+        markup_copy_menu_btn: &gtk::MenuButton,
         volume_scale: &gtk::Scale,
         context_model: gio::Menu,
     ) {
@@ -433,7 +474,14 @@ impl App {
                 app.on_menu_active(active);
             }
         ));
-        for button in [more_btn, zoom_btn, tracks_btn, speed_btn, volume_btn] {
+        for button in [
+            more_btn,
+            zoom_btn,
+            tracks_btn,
+            speed_btn,
+            volume_btn,
+            markup_copy_menu_btn,
+        ] {
             button.connect_active_notify(clone!(
                 #[strong(rename_to = app)]
                 app,
@@ -642,12 +690,126 @@ impl App {
         ));
     }
 
+    fn connect_markup_inspector_signals(self: &Rc<Self>) {
+        const ALL_TOOLS: [MarkupTool; 6] = [
+            MarkupTool::Box,
+            MarkupTool::Arrow,
+            MarkupTool::Pen,
+            MarkupTool::Highlight,
+            MarkupTool::Redact,
+            MarkupTool::Text,
+        ];
+        const ALL_COLORS: [MarkupColor; 7] = [
+            MarkupColor::Red,
+            MarkupColor::Yellow,
+            MarkupColor::Green,
+            MarkupColor::Pink,
+            MarkupColor::Blue,
+            MarkupColor::White,
+            MarkupColor::Ink,
+        ];
+        const ALL_REDACT_MODES: [MarkupRedactMode; 3] = [
+            MarkupRedactMode::Blur,
+            MarkupRedactMode::Pixel,
+            MarkupRedactMode::Black,
+        ];
+
+        for (button, tool) in self.markup_tool_btns.iter().zip(ALL_TOOLS) {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_tool(tool);
+                }
+            });
+        }
+
+        for (button, color) in self.markup_color_btns.iter().zip(ALL_COLORS) {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_color(color);
+                }
+            });
+        }
+
+        for (button, size) in self.markup_size_btns.iter().zip(MarkupStrokeSize::ALL) {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_stroke_size(size);
+                }
+            });
+        }
+
+        for (button, style) in [
+            (&self.markup_box_outline_btn, MarkupBoxStyle::Outline),
+            (&self.markup_box_fill_btn, MarkupBoxStyle::Fill),
+        ] {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_box_style(style);
+                }
+            });
+        }
+
+        for (button, mode) in self.markup_redact_mode_btns.iter().zip(ALL_REDACT_MODES) {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_redact_mode(mode);
+                }
+            });
+        }
+
+        for (button, strength) in [
+            (&self.markup_redact_soft_btn, MarkupRedactStrength::Soft),
+            (&self.markup_redact_strong_btn, MarkupRedactStrength::Strong),
+        ] {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_redact_strength(strength);
+                }
+            });
+        }
+
+        for (button, style) in [
+            (&self.markup_text_pill_btn, MarkupTextStyle::Pill),
+            (&self.markup_text_plain_btn, MarkupTextStyle::Plain),
+        ] {
+            let app = self.clone();
+            button.connect_toggled(move |toggle| {
+                if !app.updating_markup_style.get() && toggle.is_active() {
+                    app.view.set_markup_text_style(style);
+                }
+            });
+        }
+
+        let app = self.clone();
+        self.view
+            .connect_text_place_requested(move |x, y, anchor| {
+                app.open_text_entry(x, y, anchor);
+            });
+
+        let app = self.clone();
+        self.markup_text_entry.connect_activate(move |_| {
+            app.commit_text_entry();
+        });
+    }
+
     fn setup_actions(self: &Rc<Self>, gtk_app: &gtk::Application) {
         const MANAGED_ACTIONS: &[Action] = &[
             Action::Markup,
             Action::MarkupBox,
             Action::MarkupArrow,
+            Action::MarkupPen,
+            Action::MarkupHighlight,
+            Action::MarkupRedact,
+            Action::MarkupText,
             Action::MarkupCopy,
+            Action::MarkupCopyAndClose,
+            Action::MarkupSaveCopy,
             Action::MarkupClear,
             Action::Save,
             Action::Undo,
@@ -681,9 +843,43 @@ impl App {
         self.win.add_action(&self.markup_arrow_action);
 
         let app = self.clone();
+        self.markup_pen_action.connect_activate(move |_, _| {
+            app.dispatch_action(Action::MarkupPen);
+        });
+        self.win.add_action(&self.markup_pen_action);
+
+        let app = self.clone();
+        self.markup_highlight_action.connect_activate(move |_, _| {
+            app.dispatch_action(Action::MarkupHighlight);
+        });
+        self.win.add_action(&self.markup_highlight_action);
+
+        let app = self.clone();
+        self.markup_redact_action.connect_activate(move |_, _| {
+            app.dispatch_action(Action::MarkupRedact);
+        });
+        self.win.add_action(&self.markup_redact_action);
+
+        let app = self.clone();
+        self.markup_text_action.connect_activate(move |_, _| {
+            app.dispatch_action(Action::MarkupText);
+        });
+        self.win.add_action(&self.markup_text_action);
+
+        let app = self.clone();
         self.markup_copy_action
             .connect_activate(move |_, _| app.dispatch_action(Action::MarkupCopy));
         self.win.add_action(&self.markup_copy_action);
+
+        let app = self.clone();
+        self.markup_copy_close_action
+            .connect_activate(move |_, _| app.dispatch_action(Action::MarkupCopyAndClose));
+        self.win.add_action(&self.markup_copy_close_action);
+
+        let app = self.clone();
+        self.markup_save_copy_action
+            .connect_activate(move |_, _| app.dispatch_action(Action::MarkupSaveCopy));
+        self.win.add_action(&self.markup_save_copy_action);
 
         let app = self.clone();
         self.markup_clear_action.connect_activate(move |_, _| {
@@ -878,6 +1074,61 @@ impl App {
             move |controller, key, keycode, mods| {
                 if app.help_visible() {
                     return app.handle_help_key(key, mods);
+                }
+                if WidgetExt::is_visible(&app.markup_text_entry) {
+                    if key == gdk::Key::Escape {
+                        app.cancel_text_entry();
+                        return glib::Propagation::Stop;
+                    }
+                    if controller.forward(&app.markup_text_entry) {
+                        app.forwarded_key_targets.borrow_mut().insert(
+                            keycode,
+                            app.markup_text_entry.upcast_ref::<gtk::Widget>().downgrade(),
+                        );
+                        return glib::Propagation::Stop;
+                    }
+                }
+                let plain_key = !mods.intersects(
+                    gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK,
+                );
+                if app.view.is_marking_up() && plain_key {
+                    match key {
+                        gdk::Key::r | gdk::Key::R => {
+                            app.view.set_markup_tool(MarkupTool::Redact);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::bracketleft => {
+                            app.view.step_markup_stroke_size(-1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::bracketright => {
+                            app.view.step_markup_stroke_size(1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_1 => {
+                            app.view.set_markup_palette_index(0);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_2 => {
+                            app.view.set_markup_palette_index(1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_3 => {
+                            app.view.set_markup_palette_index(2);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_4 => {
+                            app.view.set_markup_palette_index(3);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_5 => {
+                            app.view.set_markup_palette_index(4);
+                            return glib::Propagation::Stop;
+                        }
+                        _ => {}
+                    }
                 }
                 if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab)
                     && app.forwarded_key_targets.borrow().len() < MAX_FORWARDED_KEYS
@@ -1366,18 +1617,12 @@ fn build_photo_controls() -> PhotoControls {
     let markup_separator = gtk::Separator::new(gtk::Orientation::Vertical);
     main_row.append(&markup_separator);
 
-    let markup_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let markup_icon = gtk::Image::from_icon_name("kina-document-edit-symbolic");
-    let markup_label = gtk::Label::new(Some("Markup"));
-    markup_box.append(&markup_icon);
-    markup_box.append(&markup_label);
-    let markup_btn = gtk::Button::builder()
-        .child(&markup_box)
-        .tooltip_text("Quick Markup (A)")
-        .build();
-    markup_btn.set_action_name(Some(&Action::Markup.detailed_name()));
-    markup_btn.add_css_class("flat");
-    markup_btn.add_css_class("text-control");
+    let markup_btn = bar_button(
+        "kina-document-edit-symbolic",
+        &Action::Markup.detailed_name(),
+        "Quick Markup (A)",
+    );
+    markup_btn.update_property(&[gtk::accessible::Property::Label("Quick Markup")]);
     main_row.append(&markup_btn);
 
     container.append(&main_row);
@@ -1401,74 +1646,424 @@ fn build_photo_controls() -> PhotoControls {
     }
 }
 
+struct MarkupInspector {
+    revealer: gtk::Revealer,
+    tool_label: gtk::Label,
+    swatch_row: gtk::Box,
+    swatch_sep: gtk::Separator,
+    color_btns: [gtk::ToggleButton; 7],
+    size_box: gtk::Box,
+    size_btns: [gtk::ToggleButton; 3],
+    box_style_sep: gtk::Separator,
+    box_style_box: gtk::Box,
+    box_outline_btn: gtk::ToggleButton,
+    box_fill_btn: gtk::ToggleButton,
+    redact_mode_box: gtk::Box,
+    redact_mode_btns: [gtk::ToggleButton; 3],
+    redact_str_sep: gtk::Separator,
+    redact_str_box: gtk::Box,
+    redact_soft_btn: gtk::ToggleButton,
+    redact_strong_btn: gtk::ToggleButton,
+    text_style_sep: gtk::Separator,
+    text_style_box: gtk::Box,
+    text_pill_btn: gtk::ToggleButton,
+    text_plain_btn: gtk::ToggleButton,
+}
+
+struct MarkupControls {
+    controls: gtk::Box,
+    separator: gtk::Separator,
+    tool_btns: [gtk::ToggleButton; 6],
+    copy_split: gtk::Box,
+    copy_menu_btn: gtk::MenuButton,
+}
+
+fn build_markup_status_cue() -> (gtk::Revealer, gtk::Label, gtk::Label) {
+    let cue_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    cue_box.add_css_class("osd-surface");
+    cue_box.add_css_class("markup-hint");
+    cue_box.set_halign(gtk::Align::Center);
+
+    let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    live_dot.add_css_class("markup-live-dot");
+    live_dot.set_valign(gtk::Align::Center);
+    live_dot.set_size_request(6, 6);
+
+    let markup_status_label = gtk::Label::new(Some("Original unchanged"));
+    let sep = gtk::Label::new(Some("·"));
+    sep.add_css_class("dim");
+    let markup_shortcut_label =
+        gtk::Label::new(Some("1–5 color · [ / ] stroke · Ctrl+Z undo · Ctrl+C copy"));
+    markup_shortcut_label.add_css_class("dim");
+
+    cue_box.append(&live_dot);
+    cue_box.append(&markup_status_label);
+    cue_box.append(&sep);
+    cue_box.append(&markup_shortcut_label);
+
+    let revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .transition_duration(220)
+        .reveal_child(false)
+        .halign(gtk::Align::Center)
+        .child(&cue_box)
+        .build();
+    (revealer, markup_status_label, markup_shortcut_label)
+}
+
+fn build_markup_inspector() -> MarkupInspector {
+    const ALL_COLORS: [MarkupColor; 7] = [
+        MarkupColor::Red,
+        MarkupColor::Yellow,
+        MarkupColor::Green,
+        MarkupColor::Pink,
+        MarkupColor::Blue,
+        MarkupColor::White,
+        MarkupColor::Ink,
+    ];
+
+    let shelf = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    shelf.add_css_class("osd-surface");
+    shelf.add_css_class("markup-inspector");
+    shelf.set_halign(gtk::Align::Center);
+
+    let tool_label = gtk::Label::new(None);
+    tool_label.set_visible(false);
+    shelf.append(&tool_label);
+
+    let swatch_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    swatch_row.set_valign(gtk::Align::Center);
+    let mut color_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(ALL_COLORS.len());
+    for color in ALL_COLORS {
+        let button = gtk::ToggleButton::new();
+        button.add_css_class("swatch-btn");
+        button.add_css_class(color.css_class());
+        button.set_size_request(18, 18);
+        button.set_halign(gtk::Align::Center);
+        button.set_valign(gtk::Align::Center);
+        button.set_hexpand(false);
+        button.set_vexpand(false);
+        button.set_tooltip_text(Some(color.label()));
+        button.update_property(&[gtk::accessible::Property::Label(color.label())]);
+        if let Some(first) = color_btns.first() {
+            button.set_group(Some(first));
+        } else {
+            button.set_active(true);
+        }
+        swatch_row.append(&button);
+        color_btns.push(button);
+    }
+    let color_btns: [gtk::ToggleButton; 7] = color_btns
+        .try_into()
+        .expect("ALL_COLORS has seven entries");
+    shelf.append(&swatch_row);
+
+    let swatch_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    shelf.append(&swatch_sep);
+
+    // Redact mode group (Blur | Pixel | Black) + strength (Soft | Strong).
+    let redact_mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    redact_mode_box.add_css_class("seg-group");
+    redact_mode_box.set_valign(gtk::Align::Center);
+    redact_mode_box.set_visible(false);
+    let mut redact_mode_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
+    for (index, (label, tip)) in [
+        ("Blur", "Smooth blur"),
+        ("Pixel", "Irreversible pixelate"),
+        ("Black", "Irreversible blackout"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let button = gtk::ToggleButton::with_label(label);
+        button.add_css_class("seg-btn");
+        button.set_tooltip_text(Some(tip));
+        if let Some(first) = redact_mode_btns.first() {
+            button.set_group(Some(first));
+        }
+        if index == 0 {
+            button.set_active(true);
+        }
+        redact_mode_box.append(&button);
+        redact_mode_btns.push(button);
+    }
+    let redact_mode_btns: [gtk::ToggleButton; 3] = redact_mode_btns
+        .try_into()
+        .expect("redact modes has three entries");
+    shelf.append(&redact_mode_box);
+
+    let redact_str_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    redact_str_sep.set_visible(false);
+    shelf.append(&redact_str_sep);
+
+    let redact_str_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    redact_str_box.add_css_class("seg-group");
+    redact_str_box.set_valign(gtk::Align::Center);
+    redact_str_box.set_visible(false);
+    let redact_soft_btn = gtk::ToggleButton::with_label("Soft");
+    redact_soft_btn.add_css_class("seg-btn");
+    let redact_strong_btn = gtk::ToggleButton::with_label("Strong");
+    redact_strong_btn.add_css_class("seg-btn");
+    redact_strong_btn.set_group(Some(&redact_soft_btn));
+    redact_strong_btn.set_active(true);
+    redact_str_box.append(&redact_soft_btn);
+    redact_str_box.append(&redact_strong_btn);
+    shelf.append(&redact_str_box);
+
+    // Stroke / font size group (visual dots: small, medium, large).
+    let size_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    size_box.add_css_class("seg-group");
+    size_box.set_valign(gtk::Align::Center);
+    let mut size_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(MarkupStrokeSize::ALL.len());
+    for (size, dot_px) in MarkupStrokeSize::ALL.into_iter().zip([5, 8, 12]) {
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("stroke-dot");
+        dot.set_size_request(dot_px, dot_px);
+        dot.set_halign(gtk::Align::Center);
+        dot.set_valign(gtk::Align::Center);
+        let button = gtk::ToggleButton::builder().child(&dot).build();
+        button.add_css_class("seg-btn");
+        button.add_css_class("seg-dot-btn");
+        button.set_tooltip_text(Some(size.tooltip()));
+        button.update_property(&[gtk::accessible::Property::Label(size.tooltip())]);
+        if let Some(first) = size_btns.first() {
+            button.set_group(Some(first));
+        }
+        if size == MarkupStrokeSize::Medium {
+            button.set_active(true);
+        }
+        size_box.append(&button);
+        size_btns.push(button);
+    }
+    let size_btns: [gtk::ToggleButton; 3] = size_btns
+        .try_into()
+        .expect("MarkupStrokeSize::ALL has three entries");
+    shelf.append(&size_box);
+
+    // Box style group (Outline | Fill).
+    let box_style_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    shelf.append(&box_style_sep);
+
+    let box_style_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    box_style_box.add_css_class("seg-group");
+    box_style_box.set_valign(gtk::Align::Center);
+    let box_outline_btn = gtk::ToggleButton::with_label("Outline");
+    box_outline_btn.add_css_class("seg-btn");
+    box_outline_btn.set_tooltip_text(Some("Outlined box"));
+    box_outline_btn.set_active(true);
+    let box_fill_btn = gtk::ToggleButton::with_label("Fill");
+    box_fill_btn.add_css_class("seg-btn");
+    box_fill_btn.set_group(Some(&box_outline_btn));
+    box_fill_btn.set_tooltip_text(Some("Box with translucent tint"));
+    box_style_box.append(&box_outline_btn);
+    box_style_box.append(&box_fill_btn);
+    shelf.append(&box_style_box);
+
+    // Text style group (Pill | Plain).
+    let text_style_sep = gtk::Separator::new(gtk::Orientation::Vertical);
+    text_style_sep.set_visible(false);
+    shelf.append(&text_style_sep);
+
+    let text_style_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    text_style_box.add_css_class("seg-group");
+    text_style_box.set_valign(gtk::Align::Center);
+    text_style_box.set_visible(false);
+    let text_pill_btn = gtk::ToggleButton::with_label("Pill");
+    text_pill_btn.add_css_class("seg-btn");
+    text_pill_btn.set_tooltip_text(Some("High-contrast label pill"));
+    text_pill_btn.set_active(true);
+    let text_plain_btn = gtk::ToggleButton::with_label("Plain");
+    text_plain_btn.add_css_class("seg-btn");
+    text_plain_btn.set_group(Some(&text_pill_btn));
+    text_plain_btn.set_tooltip_text(Some("Plain text with subtle halo"));
+    text_style_box.append(&text_pill_btn);
+    text_style_box.append(&text_plain_btn);
+    shelf.append(&text_style_box);
+
+    let revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .transition_duration(220)
+        .reveal_child(false)
+        .halign(gtk::Align::Center)
+        .child(&shelf)
+        .build();
+
+    MarkupInspector {
+        revealer,
+        tool_label,
+        swatch_row,
+        swatch_sep,
+        color_btns,
+        size_box,
+        size_btns,
+        box_style_sep,
+        box_style_box,
+        box_outline_btn,
+        box_fill_btn,
+        redact_mode_box,
+        redact_mode_btns,
+        redact_str_sep,
+        redact_str_box,
+        redact_soft_btn,
+        redact_strong_btn,
+        text_style_sep,
+        text_style_box,
+        text_pill_btn,
+        text_plain_btn,
+    }
+}
+
 /// Focused Quick Markup toolbar that replaces normal controls while drawing.
-fn build_markup_controls() -> (
-    gtk::Box,
-    gtk::Separator,
-    gtk::ToggleButton,
-    gtk::ToggleButton,
-) {
+fn build_markup_controls() -> MarkupControls {
     let markup_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     markup_controls.set_halign(gtk::Align::Center);
     markup_controls.add_css_class("markup-controls");
+
+    let draw_group = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    draw_group.set_halign(gtk::Align::Center);
+    let annotate_group = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    annotate_group.set_halign(gtk::Align::Center);
+
+    let tool_specs = [
+        ("kina-markup-box-symbolic", "Draw box", "Draw a box (B)"),
+        (
+            "kina-markup-arrow-symbolic",
+            "Draw arrow",
+            "Draw an arrow (Shift+A)",
+        ),
+        (
+            "kina-markup-pen-symbolic",
+            "Freehand pen",
+            "Freehand pen (P)",
+        ),
+        (
+            "kina-markup-highlight-symbolic",
+            "Highlighter",
+            "Highlighter (H)",
+        ),
+        (
+            "kina-markup-redact-symbolic",
+            "Blur / Redact",
+            "Blur or redact sensitive areas (R)",
+        ),
+        (
+            "kina-markup-text-symbolic",
+            "Text label",
+            "Place a text label (T)",
+        ),
+    ];
+
+    let mut tool_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(6);
+    for (index, (icon, label, tooltip)) in tool_specs.into_iter().enumerate() {
+        let btn = gtk::ToggleButton::new();
+        btn.set_icon_name(icon);
+        btn.set_tooltip_text(Some(tooltip));
+        btn.update_property(&[gtk::accessible::Property::Label(label)]);
+        btn.add_css_class("markup-tool-btn");
+        if index == 3 {
+            btn.add_css_class("markup-highlight-btn");
+        }
+        if let Some(first) = tool_btns.first() {
+            btn.set_group(Some(first));
+        } else {
+            btn.set_active(true);
+        }
+        if index < 3 {
+            draw_group.append(&btn);
+        } else {
+            annotate_group.append(&btn);
+        }
+        tool_btns.push(btn);
+    }
+    let tool_btns: [gtk::ToggleButton; 6] = tool_btns
+        .try_into()
+        .expect("tool_specs has six entries");
+
     let markup_tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     markup_tools.set_halign(gtk::Align::Center);
+    markup_tools.append(&draw_group);
+    markup_tools.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    markup_tools.append(&annotate_group);
+
     let markup_decisions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     markup_decisions.set_halign(gtk::Align::Center);
 
-    let markup_box_btn = gtk::ToggleButton::with_label("Box");
-    markup_box_btn.set_action_name(Some(&Action::MarkupBox.detailed_name()));
-    markup_box_btn.set_tooltip_text(Some("Draw a box (B)"));
-    markup_box_btn.add_css_class("flat");
-    markup_box_btn.add_css_class("text-control");
-    markup_box_btn.set_active(true);
-
-    let markup_arrow_btn = gtk::ToggleButton::with_label("Arrow");
-    markup_arrow_btn.set_group(Some(&markup_box_btn));
-    markup_arrow_btn.set_action_name(Some(&Action::MarkupArrow.detailed_name()));
-    markup_arrow_btn.set_tooltip_text(Some("Draw an arrow (Shift+A)"));
-    markup_arrow_btn.add_css_class("flat");
-    markup_arrow_btn.add_css_class("text-control");
-
-    markup_tools.append(&markup_box_btn);
-    markup_tools.append(&markup_arrow_btn);
-    markup_tools.append(&bar_button(
+    markup_decisions.append(&bar_button(
         "kina-edit-undo-symbolic",
         &Action::Undo.detailed_name(),
         "Undo last annotation (Ctrl+Z)",
     ));
-    let clear_btn = gtk::Button::with_label("Clear all");
-    clear_btn.set_action_name(Some(&Action::MarkupClear.detailed_name()));
-    clear_btn.set_tooltip_text(Some("Clear all annotations; Ctrl+Z restores them (C)"));
-    clear_btn.add_css_class("flat");
-    clear_btn.add_css_class("text-control");
-    markup_tools.append(&clear_btn);
 
-    let cancel_btn = gtk::Button::with_label("Cancel");
-    cancel_btn.set_action_name(Some(&Action::Markup.detailed_name()));
-    cancel_btn.set_tooltip_text(Some("Cancel Quick Markup (A or Escape)"));
-    cancel_btn.add_css_class("flat");
-    cancel_btn.add_css_class("text-control");
+    let cancel_btn = bar_button(
+        "kina-window-close-symbolic",
+        &Action::Markup.detailed_name(),
+        "Cancel & discard annotations (A or Escape)",
+    );
+    cancel_btn.update_property(&[gtk::accessible::Property::Label("Cancel Quick Markup")]);
+    cancel_btn.add_css_class("markup-cancel");
     markup_decisions.append(&cancel_btn);
 
-    let copy_markup_btn = gtk::Button::with_label("Copy image");
-    copy_markup_btn.set_action_name(Some(&Action::MarkupCopy.detailed_name()));
-    copy_markup_btn.set_tooltip_text(Some("Copy annotated image (Ctrl+C)"));
-    copy_markup_btn.add_css_class("flat");
-    copy_markup_btn.add_css_class("text-control");
-    copy_markup_btn.add_css_class("accent-action");
-    markup_decisions.append(&copy_markup_btn);
+    let copy_split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    copy_split.add_css_class("markup-split-cta");
+    copy_split.add_css_class("empty");
+    copy_split.set_valign(gtk::Align::Center);
+
+    let copy_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    copy_content.set_halign(gtk::Align::Center);
+    copy_content.append(&gtk::Image::from_icon_name("kina-edit-copy-symbolic"));
+    copy_content.append(&gtk::Label::new(Some("Copy")));
+
+    let copy_btn = gtk::Button::builder().child(&copy_content).build();
+    copy_btn.set_action_name(Some(&Action::MarkupCopy.detailed_name()));
+    copy_btn.set_tooltip_text(Some("Copy annotated image (Ctrl+C)"));
+    copy_btn.add_css_class("flat");
+    copy_btn.add_css_class("markup-copy-primary");
+
+    let copy_divider = gtk::Separator::new(gtk::Orientation::Vertical);
+    copy_divider.add_css_class("markup-copy-divider");
+
+    let copy_menu = gio::Menu::new();
+    copy_menu.append(
+        Some("Copy & close  (Ctrl+Shift+C)"),
+        Some(&Action::MarkupCopyAndClose.detailed_name()),
+    );
+    copy_menu.append(
+        Some("Save copy as…  (Ctrl+S)"),
+        Some(&Action::MarkupSaveCopy.detailed_name()),
+    );
+    let clear_section = gio::Menu::new();
+    clear_section.append(
+        Some("Clear all  (C)"),
+        Some(&Action::MarkupClear.detailed_name()),
+    );
+    copy_menu.append_section(None, &clear_section);
+
+    let copy_menu_btn = gtk::MenuButton::builder()
+        .icon_name("kina-go-down-symbolic")
+        .menu_model(&copy_menu)
+        .tooltip_text("Save copy or clear all")
+        .build();
+    copy_menu_btn.update_property(&[gtk::accessible::Property::Label("More markup options")]);
+    copy_menu_btn.add_css_class("flat");
+    copy_menu_btn.add_css_class("markup-copy-more");
+
+    copy_split.append(&copy_btn);
+    copy_split.append(&copy_divider);
+    copy_split.append(&copy_menu_btn);
+    markup_decisions.append(&copy_split);
 
     let markup_controls_separator = gtk::Separator::new(gtk::Orientation::Vertical);
     markup_controls.append(&markup_tools);
     markup_controls.append(&markup_controls_separator);
     markup_controls.append(&markup_decisions);
-    (
-        markup_controls,
-        markup_controls_separator,
-        markup_box_btn,
-        markup_arrow_btn,
-    )
+
+    MarkupControls {
+        controls: markup_controls,
+        separator: markup_controls_separator,
+        tool_btns,
+        copy_split,
+        copy_menu_btn,
+    }
 }
 
 /// Transient bottom toast with an undo action (FR-5.2).
@@ -1629,7 +2224,7 @@ fn viewer_css(background: &str) -> String {
                 transform 100ms ease-out;
         }}
         .osd-bar button.text-control, .osd-bar menubutton.text-control > button,
-        .osd-bar .markup-controls togglebutton.text-control {{
+        .osd-bar .markup-controls button.toggle.text-control {{
             min-width: 0;
             padding: 0 11px;
             font-weight: 500;
@@ -1688,24 +2283,218 @@ fn viewer_css(background: &str) -> String {
         }}
         .osd-bar {{ padding: 3px 5px; }}
         .markup-hint {{
-            padding: 4px 12px;
-            border-radius: 9px;
-            font-size: 0.9em;
-            color: rgba(244, 246, 250, 0.90);
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.85em;
+            color: rgba(244, 246, 250, 0.80);
+        }}
+        .markup-live-dot {{
+            min-width: 6px;
+            min-height: 6px;
+            border-radius: 999px;
+            background-color: var(--accent-bg-color, #b7e5d4);
+        }}
+        .markup-inspector {{
+            padding: 4px 10px;
+            border-radius: 999px;
+            background-color: rgba(14, 17, 23, 0.68);
+            border: 1px solid rgba(255, 255, 255, 0.10);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+        }}
+        .markup-inspector separator {{
+            min-width: 1px;
+            margin: 4px 0;
+            background-color: rgba(255, 255, 255, 0.16);
+        }}
+        .markup-inspector-label {{
+            font-size: 0.76em;
+            font-weight: 600;
+            letter-spacing: 0.05em;
+            color: rgba(244, 246, 250, 0.50);
+        }}
+        .markup-inspector button.toggle.swatch-btn {{
+            min-width: 18px;
+            min-height: 18px;
+            padding: 0;
+            margin: 0;
+            border-radius: 999px;
+            border: 2px solid transparent;
+            box-shadow: none;
+            background-image: none;
+            transition: border-color 120ms ease-out, box-shadow 120ms ease-out, transform 100ms ease-out;
+        }}
+        .markup-inspector button.toggle.swatch-btn:hover {{
+            transform: scale(1.12);
+        }}
+        .markup-inspector button.toggle.swatch-btn:checked {{
+            border-color: #ffffff;
+            box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+        }}
+        .markup-inspector button.toggle.swatch-red {{ background-color: #ef4444; }}
+        .markup-inspector button.toggle.swatch-yellow {{ background-color: #facc15; }}
+        .markup-inspector button.toggle.swatch-green {{ background-color: #22c55e; }}
+        .markup-inspector button.toggle.swatch-pink {{ background-color: #f472b6; }}
+        .markup-inspector button.toggle.swatch-blue {{ background-color: #38bdf8; }}
+        .markup-inspector button.toggle.swatch-white {{
+            background-color: #ffffff;
+            border-color: rgba(0, 0, 0, 0.25);
+        }}
+        .markup-inspector button.toggle.swatch-ink {{
+            background-color: #0f172a;
+            border-color: rgba(255, 255, 255, 0.34);
+        }}
+        .markup-inspector button.toggle.swatch-white:checked {{
+            border-color: var(--accent-bg-color, #b7e5d4);
+        }}
+        .markup-inspector button.toggle.swatch-ink:checked {{
+            border-color: #ffffff;
+        }}
+        .markup-text-entry {{
+            background-color: rgba(14, 17, 23, 0.90);
+            color: #ffffff;
+            border: 1px solid var(--accent-bg-color, #b7e5d4);
+            border-radius: 8px;
+            padding: 4px 10px;
+            font-weight: 600;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+        }}
+        .markup-inspector .seg-group {{
+            background-color: transparent;
+            border-radius: 7px;
+            padding: 0;
+        }}
+        .markup-inspector .seg-group button.toggle.seg-btn {{
+            min-width: 22px;
+            min-height: 24px;
+            padding: 0 9px;
+            border-radius: 999px;
+            border: none;
+            box-shadow: none;
+            background-color: transparent;
+            background-image: none;
+            color: rgba(244, 246, 250, 0.62);
+            font-size: 0.84em;
+            font-weight: 500;
+            transition: background-color 120ms ease-out, color 120ms ease-out;
+        }}
+        .markup-inspector .seg-group button.toggle.seg-dot-btn {{
+            min-width: 24px;
+            padding: 0;
+        }}
+        .markup-inspector .stroke-dot {{
+            border-radius: 999px;
+            background-color: currentColor;
+        }}
+        .markup-inspector .seg-group button.toggle.seg-btn:hover {{
+            background-color: rgba(255, 255, 255, 0.09);
+            color: #f4f6fa;
+        }}
+        .markup-inspector .seg-group button.toggle.seg-btn:checked {{
+            background-color: rgba(255, 255, 255, 0.18);
+            color: #ffffff;
+            font-weight: 600;
+        }}
+        .osd-bar .markup-controls button.toggle {{
+            min-width: 36px;
+            min-height: 36px;
+            padding: 0;
+            border-radius: 8px;
+            color: rgba(244, 246, 250, 0.82);
+            background-color: transparent;
+            background-image: none;
+            border: none;
+            box-shadow: none;
+            transition: background-color 140ms ease-out, color 140ms ease-out, transform 100ms ease-out;
+        }}
+        .osd-bar .markup-controls button.toggle:hover {{
+            background-color: rgba(255, 255, 255, 0.12);
+            color: #ffffff;
+        }}
+        .osd-bar .markup-controls button.toggle:active {{
+            transform: scale(0.95);
+        }}
+        .osd-bar .markup-controls button.markup-cancel {{
+            opacity: 0.65;
+        }}
+        .osd-bar .markup-controls button.markup-cancel:hover {{
+            opacity: 1;
+            background-color: rgba(239, 68, 68, 0.20);
+            color: #fca5a5;
+        }}
+        .markup-split-cta {{
+            border-radius: 8px;
+            background-color: var(--accent-bg-color, #b7e5d4);
+            color: var(--accent-fg-color, #102a23);
+            transition: background-color 140ms ease-out, opacity 140ms ease-out;
+        }}
+        .markup-split-cta.empty {{
+            background-color: transparent;
+            color: rgba(244, 246, 250, 0.42);
+        }}
+        .osd-bar .markup-split-cta button.markup-copy-primary,
+        .osd-bar .markup-split-cta menubutton.markup-copy-more > button {{
+            min-height: 36px;
+            border-radius: 0;
+            color: inherit;
+            background-color: transparent;
+            background-image: none;
+            font-weight: 600;
+        }}
+        .osd-bar .markup-split-cta button.markup-copy-primary {{
+            min-width: 0;
+            padding: 0 10px 0 11px;
+            border-top-left-radius: 8px;
+            border-bottom-left-radius: 8px;
+        }}
+        .osd-bar .markup-split-cta menubutton.markup-copy-more > button {{
+            min-width: 26px;
+            padding: 0 4px;
+            border-top-right-radius: 8px;
+            border-bottom-right-radius: 8px;
+        }}
+        .osd-bar .markup-split-cta button.markup-copy-primary:disabled {{
+            color: rgba(244, 246, 250, 0.36);
+        }}
+        .osd-bar .markup-split-cta button.markup-copy-primary:hover,
+        .osd-bar .markup-split-cta menubutton.markup-copy-more > button:hover {{
+            background-color: rgba(0, 0, 0, 0.08);
+        }}
+        .osd-bar .markup-split-cta.empty menubutton.markup-copy-more > button:hover {{
+            background-color: rgba(255, 255, 255, 0.10);
+            color: #f4f6fa;
+        }}
+        .osd-bar .markup-split-cta separator.markup-copy-divider {{
+            min-width: 1px;
+            margin: 8px 0;
+            background-color: rgba(16, 42, 35, 0.22);
+        }}
+        .osd-bar .markup-split-cta.empty separator.markup-copy-divider {{
+            background-color: rgba(255, 255, 255, 0.14);
         }}
         .rotation-status {{
             padding: 0 6px;
             font-size: 0.92em;
             color: rgba(244, 246, 250, 0.84);
         }}
-        .markup-controls togglebutton:checked,
+        .osd-bar .markup-controls button.toggle.markup-tool-btn:checked {{
+            background-color: var(--accent-bg-color, #b7e5d4);
+            color: var(--accent-fg-color, #102a23);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+        }}
+        .osd-bar .markup-controls button.toggle.markup-tool-btn.markup-highlight-btn:not(:checked) {{
+            color: #facc15;
+        }}
+        .osd-bar .markup-controls button.toggle.markup-tool-btn:checked:hover {{
+            background-color: var(--accent-bg-color, #b7e5d4);
+            color: var(--accent-fg-color, #102a23);
+            opacity: 0.94;
+        }}
         .osd-bar button.accent-action,
         .toast button.accent-action {{
             background-color: var(--accent-bg-color, #b7e5d4);
             color: var(--accent-fg-color, #102a23);
             font-weight: 600;
         }}
-        .markup-controls togglebutton:checked:hover,
         .osd-bar button.accent-action:hover,
         .toast button.accent-action:hover {{
             opacity: 0.92;
