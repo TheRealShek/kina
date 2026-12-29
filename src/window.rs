@@ -247,6 +247,10 @@ pub(crate) struct App {
     photo_controls: gtk::Box,
     animation_separator: gtk::Separator,
     zoom_label: gtk::Label,
+    zoom_scale: gtk::Scale,
+    zoom_value_label: gtk::Label,
+    zoom_pills: assembly::ZoomPills,
+    updating_zoom_scale: Cell<bool>,
     rotate_ccw_btn: gtk::Button,
     rotation_revealer: gtk::Revealer,
     rotation_controls: gtk::Box,
@@ -266,16 +270,21 @@ pub(crate) struct App {
     video_main_row: gtk::Box,
     seek_group: gtk::Box,
     play_btn: gtk::Button,
+    audio_icon: gtk::Image,
     mute_btn: gtk::Button,
     volume_scale: gtk::Scale,
     volume_value_label: gtk::Label,
     updating_volume_scale: Cell<bool>,
     speed_btn: gtk::MenuButton,
     speed_label: gtk::Label,
+    speed_pills: Vec<(f64, gtk::Button)>,
     speed_menu: gio::Menu,
     displayed_rate: Cell<f64>,
     speed_action: gio::SimpleAction,
     tracks_btn: gtk::MenuButton,
+    tracks_active_dot: gtk::Box,
+    tracks_subtitle_active: Cell<bool>,
+    tracks_audio_custom: Cell<bool>,
     tracks_menu: gio::Menu,
     overflow_menu: gio::Menu,
     narrow_image: Cell<bool>,
@@ -1267,10 +1276,9 @@ impl App {
             let seek_width = (available - time_width).clamp(48, SEEK_BAR_MAX_WIDTH);
             self.seek_bar.set_size_request(seek_width, -1);
 
-            // On wrapped narrow videos keep play, mute, and volume chevron visible;
+            // On wrapped narrow videos keep play and sound visible;
             // shed speed first, then tracks into More -> Settings.
             self.set_control_visible(&self.time_label, true);
-            self.set_control_visible(&self.mute_btn, true);
             self.set_control_visible(&self.speed_btn, true);
             self.set_control_visible(&self.tracks_btn, true);
 
@@ -1298,7 +1306,6 @@ impl App {
             .set_orientation(gtk::Orientation::Horizontal);
         self.seek_bar.set_size_request(0, -1);
         self.set_control_visible(&self.time_label, true);
-        self.set_control_visible(&self.mute_btn, true);
         self.set_control_visible(&self.speed_btn, true);
         self.set_control_visible(&self.tracks_btn, true);
         let others = |s: &Self| s.control_bar.measure(gtk::Orientation::Horizontal, -1).0;
@@ -1380,7 +1387,16 @@ impl App {
         );
     }
 
+    fn update_tracks_indicator(&self) {
+        let active = self.tracks_subtitle_active.get() || self.tracks_audio_custom.get();
+        self.tracks_active_dot.set_visible(active);
+    }
+
     fn update_subtitles(&self, snapshot: SubtitleSnapshot) {
+        let subtitle_active =
+            !matches!(snapshot.choice, SubtitleChoice::Off) && snapshot.active_label.is_some();
+        self.tracks_subtitle_active.set(subtitle_active);
+        self.update_tracks_indicator();
         rebuild_subtitle_menu(&self.subtitle_menu, &snapshot);
         self.rebuild_tracks_menu();
         self.subtitle_action
@@ -1390,6 +1406,9 @@ impl App {
     }
 
     fn update_audio(&self, snapshot: AudioSnapshot) {
+        let audio_custom = matches!(snapshot.choice, AudioChoice::Track(_));
+        self.tracks_audio_custom.set(audio_custom);
+        self.update_tracks_indicator();
         rebuild_audio_menu(&self.audio_menu, &snapshot);
         self.rebuild_tracks_menu();
         rebuild_audio_context(
@@ -1450,16 +1469,25 @@ impl App {
                     "kina-media-playback-start-symbolic"
                 },
             );
-            set_icon(
-                &self.mute_btn,
-                if player.is_muted() {
-                    "kina-audio-volume-muted-symbolic"
-                } else {
-                    "kina-audio-volume-high-symbolic"
-                },
-            );
+            let muted = player.is_muted() || player.volume() <= 0.0;
+            let mute_icon = if muted {
+                "kina-audio-volume-muted-symbolic"
+            } else {
+                "kina-audio-volume-high-symbolic"
+            };
+            set_icon(&self.mute_btn, mute_icon);
+            if self.audio_icon.icon_name().as_deref() != Some(mute_icon) {
+                self.audio_icon.set_icon_name(Some(mute_icon));
+            }
+            if muted {
+                self.mute_btn.add_css_class("muted");
+                self.audio_icon.add_css_class("muted");
+            } else {
+                self.mute_btn.remove_css_class("muted");
+                self.audio_icon.remove_css_class("muted");
+            }
             self.update_playback_rate(player.playback_rate());
-            self.sync_volume_controls(player.volume());
+            self.sync_volume_controls(player.volume(), player.is_muted());
         }
         let progress = self
             .player
@@ -1719,8 +1747,8 @@ impl App {
         )
     }
 
-    fn sync_volume_controls(&self, volume: f64) {
-        let percent = (volume * 100.0).round();
+    fn sync_volume_controls(&self, volume: f64, muted: bool) {
+        let percent = if muted { 0.0 } else { (volume * 100.0).round() };
         self.updating_volume_scale.set(true);
         self.volume_scale.set_value(percent);
         self.updating_volume_scale.set(false);
@@ -1728,12 +1756,34 @@ impl App {
     }
 
     fn update_zoom_label(&self) {
-        let label = if self.view.is_fit_mode() {
+        let fit = self.view.is_fit_mode();
+        let percent = self.view.zoom_percent().round();
+        let label = if fit {
             "Fit".to_string()
         } else {
-            format!("{:.0}%", self.view.zoom_percent())
+            format!("{percent:.0}%")
         };
         self.zoom_label.set_text(&label);
+
+        self.updating_zoom_scale.set(true);
+        let clamped = (percent / 100.0).clamp(crate::viewer::ZOOM_MIN, crate::viewer::ZOOM_MAX);
+        self.zoom_scale.set_value(clamped.ln());
+        self.updating_zoom_scale.set(false);
+        self.zoom_value_label.set_text(&format!("{percent:.0}%"));
+
+        let is_actual = !fit && (percent - 100.0).abs() < 1.0;
+        let is_double = !fit && (percent - 200.0).abs() < 1.0;
+        for (button, active) in [
+            (&self.zoom_pills.fit, fit),
+            (&self.zoom_pills.actual, is_actual),
+            (&self.zoom_pills.double, is_double),
+        ] {
+            if active {
+                button.add_css_class("active");
+            } else {
+                button.remove_css_class("active");
+            }
+        }
     }
 
     fn update_rotation_controls(&self) {
@@ -3303,7 +3353,20 @@ impl App {
             return;
         }
 
+        let is_default = (rate - 1.0).abs() < f64::EPSILON;
         self.speed_label.set_text(&format_playback_rate(rate));
+        if is_default {
+            self.speed_btn.remove_css_class("active-rate");
+        } else {
+            self.speed_btn.add_css_class("active-rate");
+        }
+        for (pill_rate, pill) in &self.speed_pills {
+            if (*pill_rate - rate).abs() < f64::EPSILON {
+                pill.add_css_class("active");
+            } else {
+                pill.remove_css_class("active");
+            }
+        }
         self.speed_action.set_state(&rate.to_variant());
         self.fitted_for.set(None);
     }
@@ -3564,8 +3627,14 @@ impl App {
             }
             Command::ResetSpeed => self.set_playback_rate(1.0),
             Command::ToggleMute => match self.with_video(Player::toggle_mute) {
-                Some(true) => self.flash("Muted"),
-                Some(false) => self.flash("Sound on"),
+                Some(true) => {
+                    self.update_transport();
+                    self.flash("Muted");
+                }
+                Some(false) => {
+                    self.update_transport();
+                    self.flash("Sound on");
+                }
                 None => {}
             },
             Command::OpenSubtitle => self.choose_external_subtitle(),
@@ -3610,7 +3679,13 @@ impl App {
                 self.change_volume(f64::from(direction.sign()) * 0.1);
             }
             Command::SetVolume(volume) => {
-                self.with_video(|player| player.set_volume(volume));
+                self.with_video(|player| {
+                    player.set_volume(volume);
+                    if volume > 0.0 && player.is_muted() {
+                        player.toggle_mute();
+                    }
+                });
+                self.update_transport();
             }
             Command::ZoomIn => self.view.zoom_by(1.25, None),
             Command::ZoomOut => self.view.zoom_by(0.8, None),
@@ -3792,6 +3867,18 @@ fn format_playback_rate(rate: f64) -> String {
         .trim_end_matches('.')
         .to_string();
     format!("{value}×")
+}
+
+/// Compact label for speed pill buttons: keeps the leading zero on fractions
+/// (`0.5`, `0.75`, `1.25`, `1.5`) and shows `×` on whole numbers (`1×`, `2×`).
+fn format_speed_pill(rate: f64) -> String {
+    let value = format!("{rate:.2}");
+    let trimmed = value.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.contains('.') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}×")
+    }
 }
 
 fn adjacent_playback_rate(current: f64, direction: i32) -> f64 {
@@ -4175,11 +4262,11 @@ mod tests {
     use super::{
         Action, Arrival, Direction, SEEK_STEP_SECONDS, SKIP_BUDGET, adjacent_playback_rate,
         cache_budget_bytes, chrome_is_held, dialog_initial_folder_path, dialog_was_cancelled,
-        excluded_path_message, format_playback_rate, format_time, initial_media_size,
-        looks_like_subtitle, position_text, rebuild_audio_context, rebuild_audio_menu,
-        rebuild_markup_context, rebuild_subtitle_context, rebuild_subtitle_menu, resize_edge_at,
-        save_control_visible, skip_target, supported_media_extensions, svg_render_dimension,
-        window_dimension,
+        excluded_path_message, format_playback_rate, format_speed_pill, format_time,
+        initial_media_size, looks_like_subtitle, position_text, rebuild_audio_context,
+        rebuild_audio_menu, rebuild_markup_context, rebuild_subtitle_context,
+        rebuild_subtitle_menu, resize_edge_at, save_control_visible, skip_target,
+        supported_media_extensions, svg_render_dimension, window_dimension,
     };
 
     use super::assembly::playback_speed_menu;
@@ -5321,6 +5408,12 @@ mod tests {
         assert_eq!(adjacent_playback_rate(2.0, 1), 2.0);
         assert_eq!(format_playback_rate(0.75), "0.75×");
         assert_eq!(format_playback_rate(1.0), "1×");
+        assert_eq!(format_speed_pill(0.5), "0.5");
+        assert_eq!(format_speed_pill(0.75), "0.75");
+        assert_eq!(format_speed_pill(1.0), "1×");
+        assert_eq!(format_speed_pill(1.25), "1.25");
+        assert_eq!(format_speed_pill(1.5), "1.5");
+        assert_eq!(format_speed_pill(2.0), "2×");
 
         assert!(Action::DEFAULT_BINDS.contains(&("bracketleft", Action::SpeedDown)));
         assert!(Action::DEFAULT_BINDS.contains(&("bracketright", Action::SpeedUp)));
