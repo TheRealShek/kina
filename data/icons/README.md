@@ -32,3 +32,5 @@ package is used.
 | `edit-undo` | [`undo-2`](https://lucide.dev/icons/undo-2) |
 | `edit-clear-all` | [`eraser`](https://lucide.dev/icons/eraser) |
 | `edit-copy` | [`copy`](https://lucide.dev/icons/copy) |
+| `playback-speed` | [`gauge`](https://lucide.dev/icons/gauge) |
+| `zoom` | [`search`](https://lucide.dev/icons/search) |

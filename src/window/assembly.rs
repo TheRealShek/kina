@@ -135,38 +135,32 @@ impl App {
             &Action::PlayPause.detailed_name(),
             "Play / pause",
         );
-        let mute_btn = bar_button(
-            "kina-audio-volume-high-symbolic",
-            &Action::Mute.detailed_name(),
-            "Mute",
-        );
-        let (volume_btn, volume_scale, volume_value_label) = build_volume_button();
+        let speed = build_speed_button();
+        let audio = build_audio_button();
         let speed_menu = playback_speed_menu();
-        let speed_label = gtk::Label::new(Some("1×"));
-        let speed_btn = gtk::MenuButton::builder()
-            .child(&speed_label)
-            .menu_model(&speed_menu)
-            .tooltip_text("Playback speed")
-            .build();
-        speed_btn.set_always_show_arrow(true);
-        speed_btn.add_css_class("flat");
-        speed_btn.add_css_class("text-control");
 
         let subtitle_menu = gio::Menu::new();
         let tracks_menu = gio::Menu::new();
-        let tracks_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let tracks_icon = gtk::Image::from_icon_name("kina-media-view-subtitles-symbolic");
-        let tracks_label = gtk::Label::new(Some("Tracks"));
-        tracks_box.append(&tracks_icon);
-        tracks_box.append(&tracks_label);
+        tracks_icon.set_halign(gtk::Align::Center);
+        tracks_icon.set_valign(gtk::Align::Center);
+        let tracks_active_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tracks_active_dot.add_css_class("status-dot");
+        tracks_active_dot.set_halign(gtk::Align::End);
+        tracks_active_dot.set_valign(gtk::Align::Start);
+        tracks_active_dot.set_visible(false);
+        let tracks_overlay = gtk::Overlay::new();
+        tracks_overlay.set_halign(gtk::Align::Center);
+        tracks_overlay.set_valign(gtk::Align::Center);
+        tracks_overlay.set_child(Some(&tracks_icon));
+        tracks_overlay.add_overlay(&tracks_active_dot);
         let tracks_btn = gtk::MenuButton::builder()
-            .child(&tracks_box)
+            .child(&tracks_overlay)
             .menu_model(&tracks_menu)
             .tooltip_text("Subtitles and audio tracks")
             .build();
-        tracks_btn.set_always_show_arrow(true);
+        tracks_btn.set_always_show_arrow(false);
         tracks_btn.add_css_class("flat");
-        tracks_btn.add_css_class("text-control");
 
         let transport = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let video_top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -177,9 +171,8 @@ impl App {
         video_main_row.append(&play_btn);
         video_main_row.append(&seek_group);
         video_main_row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        video_main_row.append(&speed_btn);
-        video_main_row.append(&mute_btn);
-        video_main_row.append(&volume_btn);
+        video_main_row.append(&speed.button);
+        video_main_row.append(&audio.button);
         video_main_row.append(&tracks_btn);
         transport.append(&video_top_row);
         transport.append(&video_main_row);
@@ -276,6 +269,10 @@ impl App {
             photo_controls: photo.container,
             animation_separator: photo.animation_separator,
             zoom_label: photo.zoom_label,
+            zoom_scale: photo.zoom_scale.clone(),
+            zoom_value_label: photo.zoom_value_label,
+            zoom_pills: photo.zoom_pills.clone(),
+            updating_zoom_scale: Cell::new(false),
             rotate_ccw_btn: photo.rotate_ccw_btn,
             rotation_revealer: photo.rotation_revealer,
             rotation_controls: photo.rotation_controls,
@@ -293,16 +290,21 @@ impl App {
             video_main_row,
             seek_group,
             play_btn,
-            mute_btn,
-            volume_scale: volume_scale.clone(),
-            volume_value_label,
+            audio_icon: audio.icon,
+            mute_btn: audio.mute_btn,
+            volume_scale: audio.volume_scale.clone(),
+            volume_value_label: audio.volume_value_label,
             updating_volume_scale: Cell::new(false),
-            speed_btn: speed_btn.clone(),
-            speed_label,
+            speed_btn: speed.button.clone(),
+            speed_label: speed.label,
+            speed_pills: speed.pills,
             speed_menu,
             displayed_rate: Cell::new(1.0),
             speed_action,
             tracks_btn: tracks_btn.clone(),
+            tracks_active_dot,
+            tracks_subtitle_active: Cell::new(false),
+            tracks_audio_custom: Cell::new(false),
             tracks_menu,
             overflow_menu,
             narrow_image: Cell::new(false),
@@ -372,12 +374,14 @@ impl App {
         app.connect_window_signals(
             &info_bar,
             &photo.zoom_btn,
+            &photo.zoom_scale,
+            &photo.zoom_pills,
             &photo.reset_rotation_btn,
             &more_btn,
             &tracks_btn,
-            &speed_btn,
-            &volume_btn,
-            &volume_scale,
+            &speed.button,
+            &audio.button,
+            &audio.volume_scale,
             context_model,
         );
 
@@ -389,11 +393,13 @@ impl App {
         self: &Rc<Self>,
         info_bar: &gtk::MenuButton,
         zoom_btn: &gtk::MenuButton,
+        zoom_scale: &gtk::Scale,
+        zoom_pills: &ZoomPills,
         reset_rotation_btn: &gtk::Button,
         more_btn: &gtk::MenuButton,
         tracks_btn: &gtk::MenuButton,
         speed_btn: &gtk::MenuButton,
-        volume_btn: &gtk::MenuButton,
+        audio_btn: &gtk::MenuButton,
         volume_scale: &gtk::Scale,
         context_model: gio::Menu,
     ) {
@@ -433,7 +439,7 @@ impl App {
                 app.on_menu_active(active);
             }
         ));
-        for button in [more_btn, zoom_btn, tracks_btn, speed_btn, volume_btn] {
+        for button in [more_btn, tracks_btn, speed_btn, audio_btn] {
             button.connect_active_notify(clone!(
                 #[strong(rename_to = app)]
                 app,
@@ -442,6 +448,54 @@ impl App {
                 }
             ));
         }
+        zoom_btn.connect_active_notify(clone!(
+            #[strong(rename_to = app)]
+            app,
+            move |button| {
+                let active = button.is_active();
+                if active {
+                    app.update_zoom_label();
+                }
+                app.on_menu_active(active);
+            }
+        ));
+        zoom_pills.fit.connect_clicked(clone!(
+            #[strong(rename_to = app)]
+            app,
+            move |_| {
+                app.execute_command(Command::ZoomFit);
+            }
+        ));
+        zoom_pills.actual.connect_clicked(clone!(
+            #[strong(rename_to = app)]
+            app,
+            move |_| {
+                app.execute_command(Command::ZoomActual);
+            }
+        ));
+        zoom_pills.double.connect_clicked(clone!(
+            #[strong(rename_to = app)]
+            app,
+            move |_| {
+                app.view.zoom_to(2.0, None);
+            }
+        ));
+        zoom_scale.connect_value_changed(clone!(
+            #[strong(rename_to = app)]
+            app,
+            move |scale| {
+                if app.updating_zoom_scale.get() {
+                    return;
+                }
+                let zoom = scale
+                    .value()
+                    .exp()
+                    .clamp(crate::viewer::ZOOM_MIN, crate::viewer::ZOOM_MAX);
+                app.zoom_value_label
+                    .set_text(&format!("{:.0}%", (zoom * 100.0).round()));
+                app.view.zoom_to(zoom, None);
+            }
+        ));
         reset_rotation_btn.connect_clicked(clone!(
             #[strong(rename_to = app)]
             app,
@@ -1231,49 +1285,221 @@ fn build_window_controls(more_btn: &gtk::MenuButton) -> gtk::Box {
     window_controls
 }
 
-fn build_volume_button() -> (gtk::MenuButton, gtk::Scale, gtk::Label) {
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 150.0, 1.0);
-    scale.set_size_request(140, -1);
-    scale.set_draw_value(false);
-    scale.set_value(100.0);
-    scale.update_property(&[gtk::accessible::Property::Label("Volume")]);
-    let value_label = gtk::Label::new(Some("100%"));
-    value_label.set_width_chars(4);
-    value_label.add_css_class("dim");
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.append(&scale);
-    row.append(&value_label);
-    let popover = gtk::Popover::builder().child(&row).autohide(true).build();
+fn build_osd_popover(child: &impl IsA<gtk::Widget>) -> gtk::Popover {
+    let popover = gtk::Popover::builder().child(child).autohide(true).build();
     popover.add_css_class("osd-popover");
-    popover.add_css_class("volume-popover");
-    let button = gtk::MenuButton::builder()
-        .popover(&popover)
-        .tooltip_text("Adjust volume")
-        .build();
-    button.set_direction(gtk::ArrowType::Up);
-    button.set_always_show_arrow(true);
-    button.add_css_class("flat");
-    button.add_css_class("volume-chevron");
-    (button, scale, value_label)
+    popover.add_css_class("audio-popover");
+    popover
 }
 
-fn zoom_menu_model() -> gio::Menu {
-    let menu = gio::Menu::new();
-    let modes = gio::Menu::new();
-    modes.append(
-        Some("Fit to Window"),
-        Some(&Action::ZoomFit.detailed_name()),
+struct SpeedControls {
+    button: gtk::MenuButton,
+    label: gtk::Label,
+    pills: Vec<(f64, gtk::Button)>,
+}
+
+fn build_speed_button() -> SpeedControls {
+    // Live rate readout shown in the video bar.
+    let label = gtk::Label::new(Some("1×"));
+    label.add_css_class("numeric");
+    label.set_halign(gtk::Align::Center);
+    label.set_valign(gtk::Align::Center);
+
+    // Compact preset pill strip inside the popover.
+    let speed_icon = gtk::Image::from_icon_name("kina-playback-speed-symbolic");
+    speed_icon.add_css_class("popover-leading-icon");
+    speed_icon.set_halign(gtk::Align::Center);
+    speed_icon.set_valign(gtk::Align::Center);
+    let pill_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    pill_strip.set_hexpand(true);
+    pill_strip.set_homogeneous(true);
+    pill_strip.add_css_class("speed-pills");
+    let mut pills = Vec::with_capacity(PLAYBACK_RATES.len());
+    for rate in PLAYBACK_RATES {
+        let pill = gtk::Button::with_label(&format_speed_pill(*rate));
+        pill.set_action_name(Some(&Action::SpeedSet.detailed_name()));
+        pill.set_action_target_value(Some(&rate.to_variant()));
+        pill.set_tooltip_text(Some(&format_playback_rate(*rate)));
+        pill.add_css_class("flat");
+        pill.add_css_class("speed-pill");
+        if (*rate - 1.0).abs() < f64::EPSILON {
+            pill.add_css_class("active");
+        }
+        pill_strip.append(&pill);
+        pills.push((*rate, pill));
+    }
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_valign(gtk::Align::Center);
+    row.append(&speed_icon);
+    row.append(&pill_strip);
+
+    // Assemble popover and menu button.
+    let popover = build_osd_popover(&row);
+    let button = gtk::MenuButton::builder()
+        .child(&label)
+        .popover(&popover)
+        .tooltip_text("Playback speed")
+        .build();
+    button.set_direction(gtk::ArrowType::Up);
+    button.set_always_show_arrow(false);
+    button.add_css_class("flat");
+    button.add_css_class("text-control");
+    SpeedControls {
+        button,
+        label,
+        pills,
+    }
+}
+
+struct AudioControls {
+    button: gtk::MenuButton,
+    icon: gtk::Image,
+    mute_btn: gtk::Button,
+    volume_scale: gtk::Scale,
+    volume_value_label: gtk::Label,
+}
+
+fn build_audio_button() -> AudioControls {
+    // Speaker icon shown in the video bar.
+    let icon = gtk::Image::from_icon_name("kina-audio-volume-high-symbolic");
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+
+    // Mute toggle, volume slider, and percentage readout.
+    let mute_btn = bar_button(
+        "kina-audio-volume-high-symbolic",
+        &Action::Mute.detailed_name(),
+        "Mute (M)",
     );
-    modes.append(
-        Some("Actual Size (100%)"),
-        Some(&Action::ZoomActual.detailed_name()),
+    mute_btn.add_css_class("popover-icon-btn");
+
+    let volume_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 150.0, 1.0);
+    volume_scale.set_hexpand(true);
+    volume_scale.set_size_request(148, -1);
+    volume_scale.set_draw_value(false);
+    volume_scale.set_value(100.0);
+    volume_scale.add_css_class("kina-slider");
+    volume_scale.update_property(&[gtk::accessible::Property::Label("Volume")]);
+    let volume_value_label = gtk::Label::new(Some("100%"));
+    volume_value_label.set_width_chars(4);
+    volume_value_label.set_halign(gtk::Align::End);
+    volume_value_label.add_css_class("dim");
+    volume_value_label.add_css_class("numeric");
+    let sound_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    sound_row.set_valign(gtk::Align::Center);
+    sound_row.append(&mute_btn);
+    sound_row.append(&volume_scale);
+    sound_row.append(&volume_value_label);
+
+    // Assemble popover and menu button.
+    let popover = build_osd_popover(&sound_row);
+    let button = gtk::MenuButton::builder()
+        .child(&icon)
+        .popover(&popover)
+        .tooltip_text("Sound and volume")
+        .build();
+    button.set_direction(gtk::ArrowType::Up);
+    button.set_always_show_arrow(false);
+    button.add_css_class("flat");
+    AudioControls {
+        button,
+        icon,
+        mute_btn,
+        volume_scale,
+        volume_value_label,
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ZoomPills {
+    pub(super) fit: gtk::Button,
+    pub(super) actual: gtk::Button,
+    pub(super) double: gtk::Button,
+}
+
+struct ZoomControls {
+    button: gtk::MenuButton,
+    label: gtk::Label,
+    scale: gtk::Scale,
+    value_label: gtk::Label,
+    pills: ZoomPills,
+}
+
+fn build_zoom_button() -> ZoomControls {
+    // Loupe icon paired with the current zoom mode or percentage in the photo bar.
+    let icon = gtk::Image::from_icon_name("kina-zoom-symbolic");
+    let zoom_label = gtk::Label::new(Some("Fit"));
+    zoom_label.add_css_class("numeric");
+    let bar_content = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    bar_content.append(&icon);
+    bar_content.append(&zoom_label);
+
+    // Preset pills for common zoom targets.
+    let pill_strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    pill_strip.set_homogeneous(true);
+    pill_strip.add_css_class("speed-pills");
+    let fit = gtk::Button::with_label("Fit");
+    let actual = gtk::Button::with_label("100%");
+    let double = gtk::Button::with_label("200%");
+    for pill in [&fit, &actual, &double] {
+        pill.add_css_class("flat");
+        pill.add_css_class("speed-pill");
+        pill_strip.append(pill);
+    }
+    fit.add_css_class("active");
+
+    // Logarithmic slider spanning the full viewer range (ZOOM_MIN..=ZOOM_MAX)
+    // so precision stays comfortable around 50–200%.
+    let slider_icon = gtk::Image::from_icon_name("kina-zoom-symbolic");
+    slider_icon.add_css_class("popover-leading-icon");
+    let zoom_scale = gtk::Scale::with_range(
+        gtk::Orientation::Horizontal,
+        crate::viewer::ZOOM_MIN.ln(),
+        crate::viewer::ZOOM_MAX.ln(),
+        0.01,
     );
-    let steps = gio::Menu::new();
-    steps.append(Some("Zoom In"), Some(&Action::ZoomIn.detailed_name()));
-    steps.append(Some("Zoom Out"), Some(&Action::ZoomOut.detailed_name()));
-    menu.append_section(None, &modes);
-    menu.append_section(None, &steps);
-    menu
+    zoom_scale.set_hexpand(true);
+    zoom_scale.set_size_request(148, -1);
+    zoom_scale.set_draw_value(false);
+    zoom_scale.set_value(1.0_f64.ln());
+    zoom_scale.add_css_class("kina-slider");
+    zoom_scale.update_property(&[gtk::accessible::Property::Label("Zoom")]);
+    let zoom_value_label = gtk::Label::new(Some("100%"));
+    zoom_value_label.set_width_chars(5);
+    zoom_value_label.set_halign(gtk::Align::End);
+    zoom_value_label.add_css_class("dim");
+    zoom_value_label.add_css_class("numeric");
+    let slider_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    slider_row.append(&slider_icon);
+    slider_row.append(&zoom_scale);
+    slider_row.append(&zoom_value_label);
+
+    // Assemble popover and menu button.
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    body.append(&pill_strip);
+    body.append(&slider_row);
+
+    let popover = build_osd_popover(&body);
+    let button = gtk::MenuButton::builder()
+        .child(&bar_content)
+        .popover(&popover)
+        .tooltip_text("Zoom level")
+        .build();
+    button.set_direction(gtk::ArrowType::Up);
+    button.set_always_show_arrow(false);
+    button.add_css_class("flat");
+    button.add_css_class("text-control");
+    ZoomControls {
+        button,
+        label: zoom_label,
+        scale: zoom_scale,
+        value_label: zoom_value_label,
+        pills: ZoomPills {
+            fit,
+            actual,
+            double,
+        },
+    }
 }
 
 struct PhotoControls {
@@ -1282,6 +1508,9 @@ struct PhotoControls {
     animation_separator: gtk::Separator,
     zoom_btn: gtk::MenuButton,
     zoom_label: gtk::Label,
+    zoom_scale: gtk::Scale,
+    zoom_value_label: gtk::Label,
+    zoom_pills: ZoomPills,
     rotate_ccw_btn: gtk::Button,
     rotation_revealer: gtk::Revealer,
     rotation_controls: gtk::Box,
@@ -1309,17 +1538,8 @@ fn build_photo_controls() -> PhotoControls {
     main_row.append(&animation_btn);
     main_row.append(&animation_separator);
 
-    let zoom_label = gtk::Label::new(Some("Fit"));
-    let zoom_menu = zoom_menu_model();
-    let zoom_btn = gtk::MenuButton::builder()
-        .child(&zoom_label)
-        .menu_model(&zoom_menu)
-        .tooltip_text("Zoom level")
-        .build();
-    zoom_btn.set_always_show_arrow(true);
-    zoom_btn.add_css_class("flat");
-    zoom_btn.add_css_class("text-control");
-    main_row.append(&zoom_btn);
+    let zoom = build_zoom_button();
+    main_row.append(&zoom.button);
 
     main_row.append(&gtk::Separator::new(gtk::Orientation::Vertical));
 
@@ -1343,14 +1563,18 @@ fn build_photo_controls() -> PhotoControls {
     let rotation_status_label = gtk::Label::new(None);
     rotation_status_label.add_css_class("rotation-status");
     rotation_controls.append(&rotation_status_label);
-    let reset_rotation_btn = gtk::Button::with_label("Reset");
+    let reset_rotation_btn = gtk::Button::from_icon_name("kina-edit-undo-symbolic");
     reset_rotation_btn.set_tooltip_text(Some("Reset pending view rotation"));
     reset_rotation_btn.add_css_class("flat");
-    reset_rotation_btn.add_css_class("text-control");
     rotation_controls.append(&reset_rotation_btn);
-    let save_btn = gtk::Button::with_label("Save rotation to file");
+    let save_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    save_box.append(&gtk::Image::from_icon_name("kina-document-save-symbolic"));
+    save_box.append(&gtk::Label::new(Some("Save")));
+    let save_btn = gtk::Button::builder()
+        .child(&save_box)
+        .tooltip_text("Save rotation to file (S)")
+        .build();
     save_btn.set_action_name(Some(&Action::Save.detailed_name()));
-    save_btn.set_tooltip_text(Some("Save rotation to file (S)"));
     save_btn.add_css_class("flat");
     save_btn.add_css_class("text-control");
     save_btn.add_css_class("accent-action");
@@ -1366,18 +1590,11 @@ fn build_photo_controls() -> PhotoControls {
     let markup_separator = gtk::Separator::new(gtk::Orientation::Vertical);
     main_row.append(&markup_separator);
 
-    let markup_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let markup_icon = gtk::Image::from_icon_name("kina-document-edit-symbolic");
-    let markup_label = gtk::Label::new(Some("Markup"));
-    markup_box.append(&markup_icon);
-    markup_box.append(&markup_label);
-    let markup_btn = gtk::Button::builder()
-        .child(&markup_box)
-        .tooltip_text("Quick Markup (A)")
-        .build();
-    markup_btn.set_action_name(Some(&Action::Markup.detailed_name()));
-    markup_btn.add_css_class("flat");
-    markup_btn.add_css_class("text-control");
+    let markup_btn = bar_button(
+        "kina-document-edit-symbolic",
+        &Action::Markup.detailed_name(),
+        "Quick Markup (A)",
+    );
     main_row.append(&markup_btn);
 
     container.append(&main_row);
@@ -1387,8 +1604,11 @@ fn build_photo_controls() -> PhotoControls {
         container,
         animation_btn,
         animation_separator,
-        zoom_btn,
-        zoom_label,
+        zoom_btn: zoom.button,
+        zoom_label: zoom.label,
+        zoom_scale: zoom.scale,
+        zoom_value_label: zoom.value_label,
+        zoom_pills: zoom.pills,
         rotate_ccw_btn,
         rotation_revealer,
         rotation_controls,
@@ -1634,10 +1854,6 @@ fn viewer_css(background: &str) -> String {
             padding: 0 11px;
             font-weight: 500;
         }}
-        .osd-bar menubutton.volume-chevron > button {{
-            min-width: 24px;
-            padding: 0 4px;
-        }}
         .window-controls image, .osd-bar image, .osd-btn image {{
             -gtk-icon-size: 18px;
         }}
@@ -1769,7 +1985,82 @@ fn viewer_css(background: &str) -> String {
             font-size: 0.9em;
             margin-bottom: 4px;
         }}
-        popover.volume-popover > contents {{ padding: 8px 12px; }}
+        popover.audio-popover > contents {{ padding: 10px 12px; }}
+        .popover-icon-btn {{
+            min-width: 30px;
+            min-height: 30px;
+            padding: 0;
+            border-radius: 7px;
+            background-color: rgba(255, 255, 255, 0.06);
+        }}
+        .popover-icon-btn:hover {{ background-color: rgba(255, 255, 255, 0.14); }}
+        .popover-icon-btn.muted, image.muted {{ color: #fca5a5; }}
+        .popover-icon-btn.muted {{ background-color: rgba(252, 165, 165, 0.14); }}
+        .popover-leading-icon {{
+            min-width: 30px;
+            min-height: 30px;
+            color: rgba(244, 246, 250, 0.78);
+            -gtk-icon-size: 16px;
+        }}
+        .speed-pills {{
+            background-color: rgba(255, 255, 255, 0.05);
+            border-radius: 8px;
+            padding: 2px;
+        }}
+        button.speed-pill {{
+            min-width: 0;
+            min-height: 26px;
+            padding: 2px 6px;
+            border-radius: 6px;
+            font-size: 0.85em;
+            font-weight: 500;
+            color: rgba(244, 246, 250, 0.80);
+            background-color: transparent;
+            box-shadow: none;
+        }}
+        button.speed-pill:hover {{
+            background-color: rgba(255, 255, 255, 0.10);
+            color: #f4f6fa;
+        }}
+        button.speed-pill.active {{
+            background-color: var(--accent-bg-color, #b7e5d4);
+            color: var(--accent-fg-color, #102a23);
+            font-weight: 700;
+        }}
+        .status-dot {{
+            min-width: 6px;
+            min-height: 6px;
+            border-radius: 999px;
+            background-color: var(--accent-bg-color, #b7e5d4);
+            border: 1px solid rgba(14, 17, 23, 0.9);
+            margin-top: 6px;
+            margin-right: 6px;
+        }}
+        scale.kina-slider trough {{
+            min-height: 4px;
+            border-radius: 999px;
+            background-color: rgba(255, 255, 255, 0.22);
+        }}
+        scale.kina-slider highlight {{
+            min-height: 4px;
+            border-radius: 999px;
+            background-color: var(--accent-bg-color, #b7e5d4);
+        }}
+        scale.kina-slider slider {{
+            min-width: 14px;
+            min-height: 14px;
+            margin: -5px 0;
+            border-radius: 999px;
+            background-color: var(--accent-bg-color, #b7e5d4);
+            border: 2px solid #161920;
+            box-shadow: none;
+        }}
+        .osd-bar menubutton > button > box {{ padding: 0; }}
+        .osd-bar menubutton.text-control > button {{ padding: 0 9px; }}
+        .osd-bar menubutton.active-rate > button {{
+            color: var(--accent-bg-color, #b7e5d4);
+            font-weight: 600;
+        }}
         "#
     )
 }
@@ -2219,5 +2510,72 @@ mod tests {
             22,
             "an escaped key must occupy the same column: {escaped}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires GTK; no windows mapped"]
+    fn osd_controls_sync_mute_speed_tracks_and_zoom() {
+        gtk::init().expect("OSD control test requires GTK");
+        let gtk_app = gtk::Application::builder()
+            .application_id("io.github.TheRealShek.Kina.Test")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        gtk_app.register(gio::Cancellable::NONE).unwrap();
+        let app = super::super::App::new(&gtk_app, crate::config::Config::default());
+
+        // Speed pills keep leading zeros and sync active state with rate.
+        let labels: Vec<String> = app
+            .speed_pills
+            .iter()
+            .filter_map(|(_, button)| button.label().map(|label| label.to_string()))
+            .collect();
+        assert_eq!(labels, vec!["0.5", "0.75", "1×", "1.25", "1.5", "2×"]);
+        assert_eq!(app.speed_label.text().as_str(), "1×");
+        assert!(!app.speed_btn.has_css_class("active-rate"));
+
+        app.update_playback_rate(1.5);
+        assert_eq!(app.speed_label.text().as_str(), "1.5×");
+        assert!(app.speed_btn.has_css_class("active-rate"));
+        assert!(
+            app.speed_pills
+                .iter()
+                .find(|(rate, _)| (*rate - 1.5).abs() < f64::EPSILON)
+                .unwrap()
+                .1
+                .has_css_class("active")
+        );
+        app.update_playback_rate(1.0);
+        assert_eq!(app.speed_label.text().as_str(), "1×");
+        assert!(!app.speed_btn.has_css_class("active-rate"));
+
+        // Muting drops the displayed slider and label to 0% without losing saved volume.
+        app.sync_volume_controls(0.75, false);
+        assert_eq!(app.volume_scale.value(), 75.0);
+        assert_eq!(app.volume_value_label.text().as_str(), "75%");
+        app.sync_volume_controls(0.75, true);
+        assert_eq!(app.volume_scale.value(), 0.0);
+        assert_eq!(app.volume_value_label.text().as_str(), "0%");
+        app.sync_volume_controls(0.75, false);
+        assert_eq!(app.volume_scale.value(), 75.0);
+        assert_eq!(app.volume_value_label.text().as_str(), "75%");
+
+        // Tracks active dot appears only when subtitles or custom audio are active.
+        assert!(!app.tracks_active_dot.property::<bool>("visible"));
+        app.tracks_subtitle_active.set(true);
+        app.update_tracks_indicator();
+        assert!(app.tracks_active_dot.property::<bool>("visible"));
+        app.tracks_subtitle_active.set(false);
+        app.tracks_audio_custom.set(true);
+        app.update_tracks_indicator();
+        assert!(app.tracks_active_dot.property::<bool>("visible"));
+        app.tracks_audio_custom.set(false);
+        app.update_tracks_indicator();
+        assert!(!app.tracks_active_dot.property::<bool>("visible"));
+
+        // Zoom defaults to Fit with the Fit pill active and synced slider readout.
+        assert_eq!(app.zoom_label.text().as_str(), "Fit");
+        assert!(app.zoom_pills.fit.has_css_class("active"));
+        assert!(!app.zoom_pills.actual.has_css_class("active"));
+        assert!(!app.zoom_pills.double.has_css_class("active"));
     }
 }
