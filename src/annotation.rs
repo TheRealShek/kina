@@ -17,6 +17,7 @@ const MAX_PEN_POINTS: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Tool {
+    Select,
     #[default]
     Box,
     Arrow,
@@ -29,6 +30,7 @@ pub(crate) enum Tool {
 impl Tool {
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::Select => "SELECT",
             Self::Box => "BOX",
             Self::Arrow => "ARROW",
             Self::Pen => "PEN",
@@ -43,7 +45,7 @@ impl Tool {
             Self::Box | Self::Arrow | Self::Pen => &InkColor::DRAW_PALETTE,
             Self::Highlight => &InkColor::HIGHLIGHT_PALETTE,
             Self::Text => &InkColor::TEXT_PALETTE,
-            Self::Redact => &[],
+            Self::Select | Self::Redact => &[],
         }
     }
 }
@@ -232,6 +234,8 @@ pub(crate) struct Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Status {
     pub tool: Tool,
+    pub selected: Option<usize>,
+    pub selected_tool: Option<Tool>,
     pub color: InkColor,
     pub highlight_color: InkColor,
     pub text_color: InkColor,
@@ -321,6 +325,10 @@ pub(crate) struct Session {
     draft: Option<Shape>,
     undo: Vec<UndoEdit>,
     source_pixels: Option<SourcePixels>,
+    selected: Option<usize>,
+    move_snapshot: Option<Vec<Shape>>,
+    move_start_shape: Option<Shape>,
+    preview_text: Option<(Point, String)>,
 }
 
 #[derive(Clone)]
@@ -345,22 +353,74 @@ impl Default for Session {
             draft: None,
             undo: Vec::new(),
             source_pixels: None,
+            selected: None,
+            move_snapshot: None,
+            move_start_shape: None,
+            preview_text: None,
         }
     }
 }
 
 impl Session {
     pub(crate) fn status(&self) -> Status {
+        let selected_shape = self.selected.and_then(|idx| self.shapes.get(idx));
+        let selected_tool = selected_shape.map(|shape| shape_tool(&shape.kind));
+        let (
+            color,
+            highlight_color,
+            text_color,
+            stroke_size,
+            box_style,
+            redact_mode,
+            redact_strength,
+            text_style,
+        ) = if let Some(shape) = selected_shape {
+            (
+                shape.color,
+                shape.color,
+                shape.color,
+                shape.stroke_size,
+                match shape.kind {
+                    ShapeKind::Box { style, .. } => style,
+                    _ => self.box_style,
+                },
+                match shape.kind {
+                    ShapeKind::Redact { mode, .. } => mode,
+                    _ => self.redact_mode,
+                },
+                match shape.kind {
+                    ShapeKind::Redact { strength, .. } => strength,
+                    _ => self.redact_strength,
+                },
+                match shape.kind {
+                    ShapeKind::Text { style, .. } => style,
+                    _ => self.text_style,
+                },
+            )
+        } else {
+            (
+                self.color,
+                self.highlight_color,
+                self.text_color,
+                self.stroke_size,
+                self.box_style,
+                self.redact_mode,
+                self.redact_strength,
+                self.text_style,
+            )
+        };
         Status {
             tool: self.tool,
-            color: self.color,
-            highlight_color: self.highlight_color,
-            text_color: self.text_color,
-            stroke_size: self.stroke_size,
-            box_style: self.box_style,
-            redact_mode: self.redact_mode,
-            redact_strength: self.redact_strength,
-            text_style: self.text_style,
+            selected: self.selected,
+            selected_tool,
+            color,
+            highlight_color,
+            text_color,
+            stroke_size,
+            box_style,
+            redact_mode,
+            redact_strength,
+            text_style,
             shape_count: self.shapes.len(),
             can_undo: self.draft.is_some() || !self.undo.is_empty(),
         }
@@ -370,39 +430,83 @@ impl Session {
         match self.tool {
             Tool::Highlight => self.highlight_color,
             Tool::Text => self.text_color,
-            Tool::Box | Tool::Arrow | Tool::Pen | Tool::Redact => self.color,
+            Tool::Select | Tool::Box | Tool::Arrow | Tool::Pen | Tool::Redact => self.color,
         }
     }
 
     pub(crate) fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.draft = None;
+        self.move_snapshot = None;
+        self.move_start_shape = None;
+        if tool != Tool::Select {
+            self.selected = None;
+        }
+        if tool != Tool::Text {
+            self.preview_text = None;
+        }
         if tool == Tool::Highlight && self.stroke_size == StrokeSize::Small {
             self.stroke_size = StrokeSize::Medium;
         }
     }
 
     pub(crate) fn needs_source_pixels(&self) -> bool {
-        self.source_pixels.is_none()
-            && self.tool == Tool::Redact
-            && self.redact_mode != RedactMode::Black
+        if self.source_pixels.is_some() {
+            return false;
+        }
+        if self.tool == Tool::Redact && self.redact_mode != RedactMode::Black {
+            return true;
+        }
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(Shape {
+                kind: ShapeKind::Redact { .. },
+                ..
+            }) = self.shapes.get(idx)
+        {
+            return true;
+        }
+        false
     }
 
     pub(crate) fn set_source_pixels(&mut self, source_pixels: SourcePixels) {
         self.source_pixels = Some(source_pixels);
     }
 
+    pub(crate) fn set_preview_text(&mut self, preview: Option<(Point, String)>) {
+        self.preview_text = preview;
+    }
+
     pub(crate) fn set_color(&mut self, color: InkColor) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && idx < self.shapes.len()
+        {
+            if self.shapes[idx].color != color {
+                self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+                self.shapes[idx].color = color;
+                self.prune_undo();
+            }
+            return;
+        }
         match self.tool {
             Tool::Highlight => self.highlight_color = color,
             Tool::Text => self.text_color = color,
             Tool::Box | Tool::Arrow | Tool::Pen => self.color = color,
-            Tool::Redact => {}
+            Tool::Select | Tool::Redact => {}
         }
     }
 
     pub(crate) fn set_palette_index(&mut self, index: usize) -> bool {
-        let Some(&color) = self.tool.palette().get(index) else {
+        let palette = if self.tool == Tool::Select {
+            self.selected
+                .and_then(|idx| self.shapes.get(idx))
+                .map(|shape| shape_tool(&shape.kind).palette())
+                .unwrap_or(&[])
+        } else {
+            self.tool.palette()
+        };
+        let Some(&color) = palette.get(index) else {
             return false;
         };
         self.set_color(color);
@@ -410,32 +514,182 @@ impl Session {
     }
 
     pub(crate) fn set_stroke_size(&mut self, stroke_size: StrokeSize) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && idx < self.shapes.len()
+        {
+            if self.shapes[idx].stroke_size != stroke_size {
+                self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+                self.shapes[idx].stroke_size = stroke_size;
+                self.prune_undo();
+            }
+            return;
+        }
         self.stroke_size = stroke_size;
     }
 
     pub(crate) fn step_stroke_size(&mut self, delta: i8) {
-        let next = self.stroke_size.step(delta);
-        self.stroke_size = if self.tool == Tool::Highlight && next == StrokeSize::Small {
+        let current = if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(shape) = self.shapes.get(idx)
+        {
+            shape.stroke_size
+        } else {
+            self.stroke_size
+        };
+        let next = current.step(delta);
+        let active_tool = if self.tool == Tool::Select {
+            self.selected
+                .and_then(|idx| self.shapes.get(idx))
+                .map(|shape| shape_tool(&shape.kind))
+                .unwrap_or(Tool::Select)
+        } else {
+            self.tool
+        };
+        let clamped = if active_tool == Tool::Highlight && next == StrokeSize::Small {
             StrokeSize::Medium
         } else {
             next
         };
+        self.set_stroke_size(clamped);
     }
 
     pub(crate) fn set_box_style(&mut self, box_style: BoxStyle) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(Shape {
+                kind: ShapeKind::Box { style, .. },
+                ..
+            }) = self.shapes.get(idx)
+            && *style != box_style
+        {
+            self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+            if let ShapeKind::Box { style, .. } = &mut self.shapes[idx].kind {
+                *style = box_style;
+            }
+            self.prune_undo();
+            return;
+        }
         self.box_style = box_style;
     }
 
     pub(crate) fn set_redact_mode(&mut self, mode: RedactMode) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(Shape {
+                kind: ShapeKind::Redact { mode: cur, .. },
+                ..
+            }) = self.shapes.get(idx)
+            && *cur != mode
+        {
+            self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+            if let ShapeKind::Redact { mode: cur, .. } = &mut self.shapes[idx].kind {
+                *cur = mode;
+            }
+            self.prune_undo();
+            return;
+        }
         self.redact_mode = mode;
     }
 
     pub(crate) fn set_redact_strength(&mut self, strength: RedactStrength) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(Shape {
+                kind: ShapeKind::Redact { strength: cur, .. },
+                ..
+            }) = self.shapes.get(idx)
+            && *cur != strength
+        {
+            self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+            if let ShapeKind::Redact { strength: cur, .. } = &mut self.shapes[idx].kind {
+                *cur = strength;
+            }
+            self.prune_undo();
+            return;
+        }
         self.redact_strength = strength;
     }
 
     pub(crate) fn set_text_style(&mut self, style: TextStyle) {
+        if self.tool == Tool::Select
+            && let Some(idx) = self.selected
+            && let Some(Shape {
+                kind: ShapeKind::Text { style: cur, .. },
+                ..
+            }) = self.shapes.get(idx)
+            && *cur != style
+        {
+            self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+            if let ShapeKind::Text { style: cur, .. } = &mut self.shapes[idx].kind {
+                *cur = style;
+            }
+            self.prune_undo();
+            return;
+        }
         self.text_style = style;
+    }
+
+    pub(crate) fn hit_test(&self, point: Point, source_min_dim: f64, pad: f64) -> Option<usize> {
+        let pad = pad.max(6.0);
+        for (idx, shape) in self.shapes.iter().enumerate().rev() {
+            if shape_hit(shape, point, source_min_dim, pad) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn begin_select(&mut self, point: Point, source_min_dim: f64, pad: f64) -> bool {
+        if let Some(idx) = self.hit_test(point, source_min_dim, pad) {
+            self.selected = Some(idx);
+            self.move_snapshot = Some(self.shapes.clone());
+            self.move_start_shape = Some(self.shapes[idx].clone());
+            true
+        } else {
+            self.selected = None;
+            self.move_snapshot = None;
+            self.move_start_shape = None;
+            false
+        }
+    }
+
+    pub(crate) fn move_selected(&mut self, dx: f64, dy: f64, source_size: (f64, f64)) {
+        let (Some(idx), Some(origin)) = (self.selected, self.move_start_shape.as_ref()) else {
+            return;
+        };
+        if idx >= self.shapes.len() {
+            return;
+        }
+        let mut moved = origin.clone();
+        translate_shape(&mut moved, dx, dy, source_size);
+        self.shapes[idx] = moved;
+    }
+
+    pub(crate) fn end_move(&mut self) {
+        let snapshot = self.move_snapshot.take();
+        let origin = self.move_start_shape.take();
+        if let (Some(snapshot), Some(origin), Some(idx)) = (snapshot, origin, self.selected)
+            && self.shapes.get(idx).is_some_and(|shape| shape != &origin)
+        {
+            self.undo.push(UndoEdit::Restore(snapshot));
+            self.prune_undo();
+        }
+    }
+
+    pub(crate) fn delete_selected(&mut self) -> bool {
+        let Some(idx) = self.selected.take() else {
+            return false;
+        };
+        if idx >= self.shapes.len() {
+            return false;
+        }
+        self.undo.push(UndoEdit::Restore(self.shapes.clone()));
+        self.shapes.remove(idx);
+        self.move_snapshot = None;
+        self.move_start_shape = None;
+        self.prune_undo();
+        true
     }
 
     pub(crate) fn begin(&mut self, point: Point) -> bool {
@@ -464,7 +718,7 @@ impl Session {
                 mode: self.redact_mode,
                 strength: self.redact_strength,
             },
-            Tool::Text => return false,
+            Tool::Select | Tool::Text => return false,
         };
         self.draft = Some(Shape {
             color: self.active_color(),
@@ -575,6 +829,9 @@ impl Session {
             }
             UndoEdit::Restore(shapes) => self.shapes = shapes,
         }
+        if self.selected.is_some_and(|idx| idx >= self.shapes.len()) {
+            self.selected = None;
+        }
         true
     }
 
@@ -586,6 +843,10 @@ impl Session {
             self.prune_undo();
         }
         self.draft = None;
+        self.selected = None;
+        self.move_snapshot = None;
+        self.move_start_shape = None;
+        self.preview_text = None;
         changed
     }
 
@@ -644,6 +905,7 @@ pub(crate) fn append(
             display_scale,
             stroke,
             min_dim,
+            source_size,
             session.source_pixels.as_ref(),
             &prior_black_rects,
         );
@@ -662,14 +924,177 @@ pub(crate) fn append(
             ));
         }
     }
+
+    if include_draft {
+        // Live clamped text preview using the exact same layout function as export.
+        if let Some((anchor, text)) = session.preview_text.as_ref()
+            && !text.trim().is_empty()
+        {
+            draw_text(
+                &cr,
+                *anchor,
+                text.trim(),
+                session.text_style,
+                session.text_color,
+                session.stroke_size,
+                display_scale,
+                min_dim,
+                source_size,
+            );
+        }
+
+        // Dashed selection outline shown only in preview, never in exported pixels.
+        if let Some(idx) = session.selected
+            && let Some(shape) = session.shapes.get(idx)
+        {
+            let (x0, y0, x1, y1) = shape_bounds(shape, min_dim);
+            let pad = 6.0 * display_scale;
+            let sx = x0 * display_scale - pad;
+            let sy = y0 * display_scale - pad;
+            let sw = ((x1 - x0) * display_scale + pad * 2.0).max(12.0);
+            let sh = ((y1 - y0) * display_scale + pad * 2.0).max(12.0);
+
+            let _ = cr.save();
+            cr.rectangle(sx, sy, sw, sh);
+            cr.set_source_rgba(0.06, 0.16, 0.14, 0.65);
+            cr.set_line_width(3.0);
+            let _ = cr.stroke();
+
+            cr.rectangle(sx, sy, sw, sh);
+            cr.set_dash(&[6.0, 4.0], 0.0);
+            cr.set_source_rgba(0.718, 0.898, 0.831, 0.98);
+            cr.set_line_width(1.6);
+            let _ = cr.stroke();
+            let _ = cr.restore();
+        }
+    }
 }
 
+fn shape_tool(kind: &ShapeKind) -> Tool {
+    match kind {
+        ShapeKind::Box { .. } => Tool::Box,
+        ShapeKind::Arrow { .. } => Tool::Arrow,
+        ShapeKind::Pen { .. } => Tool::Pen,
+        ShapeKind::Highlight { .. } => Tool::Highlight,
+        ShapeKind::Redact { .. } => Tool::Redact,
+        ShapeKind::Text { .. } => Tool::Text,
+    }
+}
+
+fn shape_bounds(shape: &Shape, source_min_dim: f64) -> (f64, f64, f64, f64) {
+    match &shape.kind {
+        ShapeKind::Box { start, end, .. }
+        | ShapeKind::Arrow { start, end }
+        | ShapeKind::Redact { start, end, .. } => (
+            start.x.min(end.x),
+            start.y.min(end.y),
+            start.x.max(end.x),
+            start.y.max(end.y),
+        ),
+        ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for p in points {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+            if !min_x.is_finite() {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                (min_x, min_y, max_x, max_y)
+            }
+        }
+        ShapeKind::Text { anchor, text, .. } => {
+            let font_px =
+                (source_min_dim * 0.032).clamp(16.0, 56.0) * shape.stroke_size.scale_factor();
+            let width = (text.chars().count().max(1) as f64) * font_px * 0.62;
+            let height = font_px * 1.25;
+            (anchor.x, anchor.y, anchor.x + width, anchor.y + height)
+        }
+    }
+}
+
+fn dist_to_segment(point: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f64::EPSILON {
+        return (point.x - a.x).hypot(point.y - a.y);
+    }
+    let t = (((point.x - a.x) * dx + (point.y - a.y) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.x + t * dx;
+    let proj_y = a.y + t * dy;
+    (point.x - proj_x).hypot(point.y - proj_y)
+}
+
+fn shape_hit(shape: &Shape, point: Point, source_min_dim: f64, pad: f64) -> bool {
+    match &shape.kind {
+        ShapeKind::Box { start, end, .. } | ShapeKind::Redact { start, end, .. } => {
+            let x0 = start.x.min(end.x) - pad;
+            let y0 = start.y.min(end.y) - pad;
+            let x1 = start.x.max(end.x) + pad;
+            let y1 = start.y.max(end.y) + pad;
+            point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1
+        }
+        ShapeKind::Arrow { start, end } => dist_to_segment(point, *start, *end) <= pad + 4.0,
+        ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
+            let hit_pad = match shape.kind {
+                ShapeKind::Highlight { .. } => pad + 14.0,
+                _ => pad + 6.0,
+            };
+            points
+                .windows(2)
+                .any(|pair| dist_to_segment(point, pair[0], pair[1]) <= hit_pad)
+        }
+        ShapeKind::Text { .. } => {
+            let (x0, y0, x1, y1) = shape_bounds(shape, source_min_dim);
+            point.x >= x0 - pad && point.x <= x1 + pad && point.y >= y0 - pad && point.y <= y1 + pad
+        }
+    }
+}
+
+fn translate_shape(shape: &mut Shape, dx: f64, dy: f64, source_size: (f64, f64)) {
+    let (img_w, img_h) = source_size;
+    let min_dim = img_w.min(img_h).max(1.0);
+    let (x0, y0, x1, y1) = shape_bounds(shape, min_dim);
+    let clamped_dx = dx.clamp(-x0, (img_w - x1).max(-x0));
+    let clamped_dy = dy.clamp(-y0, (img_h - y1).max(-y0));
+
+    let shift = |p: &mut Point| {
+        p.x += clamped_dx;
+        p.y += clamped_dy;
+    };
+
+    match &mut shape.kind {
+        ShapeKind::Box { start, end, .. }
+        | ShapeKind::Arrow { start, end }
+        | ShapeKind::Redact { start, end, .. } => {
+            shift(start);
+            shift(end);
+        }
+        ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
+            for p in points {
+                shift(p);
+            }
+        }
+        ShapeKind::Text { anchor, .. } => {
+            shift(anchor);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_shape(
     cr: &cairo::Context,
     shape: &Shape,
     scale: f64,
     stroke: f64,
     source_min_dim: f64,
+    source_size: (f64, f64),
     source_pixels: Option<&SourcePixels>,
     prior_black_rects: &[(f64, f64, f64, f64)],
 ) {
@@ -792,6 +1217,7 @@ fn draw_shape(
                 shape.stroke_size,
                 scale,
                 source_min_dim,
+                source_size,
             );
         }
     }
@@ -1173,11 +1599,10 @@ fn draw_text(
     size: StrokeSize,
     scale: f64,
     source_min_dim: f64,
+    source_size: (f64, f64),
 ) {
     let base_font = (source_min_dim * 0.032).clamp(16.0, 56.0) * size.scale_factor();
     let font_px = (base_font * scale).max(11.0);
-    let x = anchor.x * scale;
-    let y = anchor.y * scale;
     let (red, green, blue) = color.rgb();
 
     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
@@ -1190,6 +1615,10 @@ fn draw_text(
     let pad_y = font_px * 0.28;
     let box_w = extents.width() + pad_x * 2.0;
     let box_h = extents.height() + pad_y * 2.0;
+    let max_x = (source_size.0 * scale - box_w + pad_x).max(pad_x);
+    let max_y = (source_size.1 * scale - box_h + pad_y).max(pad_y);
+    let x = (anchor.x * scale).clamp(pad_x, max_x);
+    let y = (anchor.y * scale).clamp(pad_y, max_y);
     let text_x = x - extents.x_bearing();
     let text_y = y - extents.y_bearing();
 
@@ -1368,7 +1797,7 @@ mod tests {
         for shape in &shapes {
             let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
             let cr = cairo::Context::new(&surface).unwrap();
-            draw_shape(&cr, shape, 1.0, 4.0, 64.0, Some(&pixels), &[]);
+            draw_shape(&cr, shape, 1.0, 4.0, 64.0, (64.0, 64.0), Some(&pixels), &[]);
             drop(cr);
             surface.flush();
             assert!(
@@ -1376,6 +1805,47 @@ mod tests {
                 "{shape:?} should produce non-transparent pixels"
             );
         }
+    }
+
+    #[test]
+    fn select_move_restyle_and_delete_are_undoable() {
+        let mut session = Session::default();
+        assert!(session.begin(point(10.0, 10.0)));
+        session.update(point(40.0, 40.0));
+        assert_eq!(session.commit(3.0), CommitResult::Added);
+
+        session.set_tool(Tool::Select);
+        assert!(session.begin_select(point(25.0, 25.0), 200.0, 6.0));
+        assert_eq!(session.status().selected, Some(0));
+
+        session.move_selected(20.0, 10.0, (200.0, 200.0));
+        session.end_move();
+        if let ShapeKind::Box { start, end, .. } = session.shapes[0].kind {
+            assert_eq!(start, point(30.0, 20.0));
+            assert_eq!(end, point(60.0, 50.0));
+        } else {
+            panic!("expected Box");
+        }
+
+        // Restyle selected shape directly.
+        session.set_color(InkColor::Blue);
+        assert_eq!(session.shapes[0].color, InkColor::Blue);
+        assert!(session.undo());
+        assert_eq!(session.shapes[0].color, InkColor::Red);
+
+        // Undo move.
+        assert!(session.undo());
+        if let ShapeKind::Box { start, .. } = session.shapes[0].kind {
+            assert_eq!(start, point(10.0, 10.0));
+        }
+
+        // Delete selected and undo delete.
+        assert!(session.begin_select(point(20.0, 20.0), 200.0, 6.0));
+        assert!(session.delete_selected());
+        assert_eq!(session.status().shape_count, 0);
+        assert_eq!(session.status().selected, None);
+        assert!(session.undo());
+        assert_eq!(session.status().shape_count, 1);
     }
 
     #[test]

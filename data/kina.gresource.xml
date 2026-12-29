@@ -19,6 +19,7 @@
     <file alias="kina-edit-undo-symbolic.svg">icons/kina-edit-undo-symbolic.svg</file>
     <file alias="kina-edit-clear-all-symbolic.svg">icons/kina-edit-clear-all-symbolic.svg</file>
     <file alias="kina-edit-copy-symbolic.svg">icons/kina-edit-copy-symbolic.svg</file>
+    <file alias="kina-markup-select-symbolic.svg">icons/kina-markup-select-symbolic.svg</file>
     <file alias="kina-markup-box-symbolic.svg">icons/kina-markup-box-symbolic.svg</file>
     <file alias="kina-markup-arrow-symbolic.svg">icons/kina-markup-arrow-symbolic.svg</file>
     <file alias="kina-markup-pen-symbolic.svg">icons/kina-markup-pen-symbolic.svg</file>

@@ -315,6 +315,7 @@ impl App {
             markup_controls_separator: markup.separator,
             markup_tool_btns: markup.tool_btns.clone(),
             markup_copy_split: markup.copy_split,
+            markup_copy_label: markup.copy_label,
             markup_text_entry,
             markup_text_anchor: Cell::new(None),
             updating_markup_style: Cell::new(false),
@@ -693,7 +694,8 @@ impl App {
     }
 
     fn connect_markup_inspector_signals(self: &Rc<Self>) {
-        const ALL_TOOLS: [MarkupTool; 6] = [
+        const ALL_TOOLS: [MarkupTool; 7] = [
+            MarkupTool::Select,
             MarkupTool::Box,
             MarkupTool::Arrow,
             MarkupTool::Pen,
@@ -799,7 +801,16 @@ impl App {
         });
 
         let app = self.clone();
-        self.markup_text_entry.connect_changed(move |_| {
+        self.markup_text_entry.connect_changed(move |entry| {
+            if let Some(anchor) = app.markup_text_anchor.get() {
+                let text = entry.text().to_string();
+                let preview = if text.trim().is_empty() {
+                    None
+                } else {
+                    Some((anchor, text))
+                };
+                app.view.set_markup_preview_text(preview);
+            }
             app.sync_markup_copy_style();
             app.sync_action_enabled();
         });
@@ -1122,6 +1133,15 @@ impl App {
                     });
                     if !is_user_bound {
                         match normalized {
+                            gdk::Key::v => {
+                                app.switch_markup_tool(MarkupTool::Select);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::Delete | gdk::Key::KP_Delete | gdk::Key::BackSpace => {
+                                if app.view.delete_selected_markup() {
+                                    return glib::Propagation::Stop;
+                                }
+                            }
                             gdk::Key::r => {
                                 app.switch_markup_tool(MarkupTool::Redact);
                                 return glib::Propagation::Stop;
@@ -1703,8 +1723,9 @@ struct MarkupInspector {
 struct MarkupControls {
     controls: gtk::Box,
     separator: gtk::Separator,
-    tool_btns: [gtk::ToggleButton; 6],
+    tool_btns: [gtk::ToggleButton; 7],
     copy_split: gtk::Box,
+    copy_label: gtk::Label,
     copy_menu_btn: gtk::MenuButton,
 }
 
@@ -1954,6 +1975,11 @@ fn build_markup_controls() -> MarkupControls {
     annotate_group.set_halign(gtk::Align::Center);
 
     let tool_specs = [
+        (
+            "kina-markup-select-symbolic",
+            "Select / move",
+            "Select, move, restyle, or delete annotations (V)",
+        ),
         ("kina-markup-box-symbolic", "Draw box", "Draw a box (B)"),
         (
             "kina-markup-arrow-symbolic",
@@ -1982,30 +2008,31 @@ fn build_markup_controls() -> MarkupControls {
         ),
     ];
 
-    let mut tool_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(6);
+    let mut tool_btns: Vec<gtk::ToggleButton> = Vec::with_capacity(7);
     for (index, (icon, label, tooltip)) in tool_specs.into_iter().enumerate() {
         let btn = gtk::ToggleButton::new();
         btn.set_icon_name(icon);
         btn.set_tooltip_text(Some(tooltip));
         btn.update_property(&[gtk::accessible::Property::Label(label)]);
         btn.add_css_class("markup-tool-btn");
-        if index == 3 {
+        if index == 4 {
             btn.add_css_class("markup-highlight-btn");
         }
         if let Some(first) = tool_btns.first() {
             btn.set_group(Some(first));
-        } else {
+        }
+        if index == 1 {
             btn.set_active(true);
         }
-        if index < 3 {
+        if index < 4 {
             draw_group.append(&btn);
         } else {
             annotate_group.append(&btn);
         }
         tool_btns.push(btn);
     }
-    let tool_btns: [gtk::ToggleButton; 6] =
-        tool_btns.try_into().expect("tool_specs has six entries");
+    let tool_btns: [gtk::ToggleButton; 7] =
+        tool_btns.try_into().expect("tool_specs has seven entries");
 
     let markup_tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     markup_tools.set_halign(gtk::Align::Center);
@@ -2036,10 +2063,11 @@ fn build_markup_controls() -> MarkupControls {
     copy_split.add_css_class("empty");
     copy_split.set_valign(gtk::Align::Center);
 
+    let copy_label = gtk::Label::new(Some("Copy"));
     let copy_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     copy_content.set_halign(gtk::Align::Center);
     copy_content.append(&gtk::Image::from_icon_name("kina-edit-copy-symbolic"));
-    copy_content.append(&gtk::Label::new(Some("Copy")));
+    copy_content.append(&copy_label);
 
     let copy_btn = gtk::Button::builder().child(&copy_content).build();
     copy_btn.set_action_name(Some(&Action::MarkupCopy.detailed_name()));
@@ -2090,6 +2118,7 @@ fn build_markup_controls() -> MarkupControls {
         separator: markup_controls_separator,
         tool_btns,
         copy_split,
+        copy_label,
         copy_menu_btn,
     }
 }

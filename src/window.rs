@@ -285,8 +285,9 @@ pub(crate) struct App {
     markup_text_plain_btn: gtk::ToggleButton,
     markup_controls: gtk::Box,
     markup_controls_separator: gtk::Separator,
-    markup_tool_btns: [gtk::ToggleButton; 6],
+    markup_tool_btns: [gtk::ToggleButton; 7],
     markup_copy_split: gtk::Box,
+    markup_copy_label: gtk::Label,
     markup_text_entry: gtk::Entry,
     markup_text_anchor: Cell<Option<MarkupPoint>>,
     updating_markup_style: Cell<bool>,
@@ -1253,7 +1254,9 @@ impl App {
             return;
         }
         if self.controls_stack.visible_child_name().as_deref() == Some("markup") {
-            let stack_markup = width > 0 && width < 520;
+            let narrow_copy = width > 0 && width < 580;
+            let stack_markup = width > 0 && width < 420;
+            self.markup_copy_label.set_visible(!narrow_copy);
             self.markup_controls.set_orientation(if stack_markup {
                 gtk::Orientation::Vertical
             } else {
@@ -1915,7 +1918,8 @@ impl App {
     }
 
     fn sync_markup_controls(&self, status: MarkupStatus) {
-        const ALL_TOOLS: [MarkupTool; 6] = [
+        const ALL_TOOLS: [MarkupTool; 7] = [
+            MarkupTool::Select,
             MarkupTool::Box,
             MarkupTool::Arrow,
             MarkupTool::Pen,
@@ -1944,6 +1948,15 @@ impl App {
             button.set_active(status.tool == tool);
         }
 
+        // When Select is active with a selected shape, show that shape's style controls.
+        let effective_tool = if status.tool == MarkupTool::Select {
+            status.selected_tool
+        } else {
+            Some(status.tool)
+        };
+        self.markup_inspector_revealer
+            .set_reveal_child(self.view.is_marking_up() && effective_tool.is_some());
+
         let status_text = match status.shape_count {
             0 => "Original unchanged".to_owned(),
             1 => "1 edit · Original unchanged".to_owned(),
@@ -1958,28 +1971,34 @@ impl App {
             self.markup_hint.set_text(&status_text);
         }
         self.markup_inspector_tool_label
-            .set_text(status.tool.label());
+            .set_text(effective_tool.map_or("SELECT", MarkupTool::label));
 
         let shortcut_hint = match status.tool {
+            MarkupTool::Select => "Click to select · Drag to move · Delete removes",
             MarkupTool::Box | MarkupTool::Arrow | MarkupTool::Pen => {
                 "1–5 color · [ / ] stroke · Ctrl+Z undo · Ctrl+C copy"
             }
             MarkupTool::Highlight => "1–4 color · [ / ] stroke · Drag across text",
-            MarkupTool::Redact => "Drag over secrets · Pixel & Black are irreversible",
+            MarkupTool::Redact => "Drag over secrets · Black recommended for secrets",
             MarkupTool::Text => "Click image to place label · Enter confirms · Esc cancels",
         };
         self.markup_shortcut_label.set_text(shortcut_hint);
 
-        let palette = status.tool.palette();
+        let palette = effective_tool.map_or(&[][..], MarkupTool::palette);
         let show_swatches = !palette.is_empty();
         self.set_control_visible(&self.markup_swatch_row, show_swatches);
         self.set_control_visible(&self.markup_swatch_sep, show_swatches);
-        let active_color = match status.tool {
-            MarkupTool::Highlight => status.highlight_color,
-            MarkupTool::Text => status.text_color,
-            MarkupTool::Box | MarkupTool::Arrow | MarkupTool::Pen | MarkupTool::Redact => {
-                status.color
-            }
+        let active_color = match effective_tool {
+            Some(MarkupTool::Highlight) => status.highlight_color,
+            Some(MarkupTool::Text) => status.text_color,
+            Some(
+                MarkupTool::Box
+                | MarkupTool::Arrow
+                | MarkupTool::Pen
+                | MarkupTool::Redact
+                | MarkupTool::Select,
+            )
+            | None => status.color,
         };
         for (button, color) in self.markup_color_btns.iter().zip(ALL_COLORS) {
             let visible = palette.contains(&color);
@@ -1989,12 +2008,15 @@ impl App {
             }
         }
 
-        let is_redact = status.tool == MarkupTool::Redact;
-        let is_highlight = status.tool == MarkupTool::Highlight;
-        let is_box = status.tool == MarkupTool::Box;
-        let is_text = status.tool == MarkupTool::Text;
+        let is_redact = effective_tool == Some(MarkupTool::Redact);
+        let is_highlight = effective_tool == Some(MarkupTool::Highlight);
+        let is_box = effective_tool == Some(MarkupTool::Box);
+        let is_text = effective_tool == Some(MarkupTool::Text);
 
-        self.set_control_visible(&self.markup_size_box, !is_redact);
+        self.set_control_visible(
+            &self.markup_size_box,
+            !is_redact && effective_tool.is_some(),
+        );
         self.set_control_visible(&self.markup_size_btns[0], !is_highlight);
         for (button, size) in self.markup_size_btns.iter().zip(MarkupStrokeSize::ALL) {
             button.set_active(status.stroke_size == size);
@@ -2064,6 +2086,7 @@ impl App {
         }
         self.markup_text_anchor.set(Some(anchor));
         self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
         let max_x = (self.view.width() - 220).max(12);
         let max_y = (self.view.height() - 160).max(12);
         self.markup_text_entry
@@ -2088,6 +2111,7 @@ impl App {
             self.markup_text_anchor.set(None);
             self.markup_text_entry.set_visible(false);
             self.markup_text_entry.set_text("");
+            self.view.set_markup_preview_text(None);
             self.view.grab_focus();
             return true;
         }
@@ -2098,6 +2122,7 @@ impl App {
         self.markup_text_anchor.set(None);
         self.markup_text_entry.set_visible(false);
         self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
         self.view.grab_focus();
         true
     }
@@ -2107,6 +2132,7 @@ impl App {
         self.markup_text_anchor.set(None);
         self.markup_text_entry.set_visible(false);
         self.markup_text_entry.set_text("");
+        self.view.set_markup_preview_text(None);
         if was_open {
             self.view.grab_focus();
         }

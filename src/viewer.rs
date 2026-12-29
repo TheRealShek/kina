@@ -877,6 +877,21 @@ impl ImageView {
         added
     }
 
+    pub(crate) fn set_markup_preview_text(&self, preview: Option<(Point, String)>) {
+        if let Some(session) = self.state().annotation.as_mut() {
+            session.set_preview_text(preview);
+        }
+        self.queue_draw();
+    }
+
+    pub(crate) fn delete_selected_markup(&self) -> bool {
+        let mut deleted = false;
+        self.update_markup_session(|session| {
+            deleted = session.delete_selected();
+        });
+        deleted
+    }
+
     fn update_markup_session(&self, update: impl FnOnce(&mut Session)) {
         let status = {
             let mut st = self.state();
@@ -1237,6 +1252,31 @@ impl ImageView {
                     view.emit_text_place_requested(x, y, point);
                     return;
                 }
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select)
+                {
+                    let Some(transform) = view.view_transform() else {
+                        gesture.set_state(gtk::EventSequenceState::Denied);
+                        return;
+                    };
+                    let min_dim = transform.source.0.min(transform.source.1).max(1.0);
+                    let pad = transform.source_distance(10.0);
+                    let hit = view
+                        .state()
+                        .annotation
+                        .as_mut()
+                        .is_some_and(|session| session.begin_select(point, min_dim, pad));
+                    if hit {
+                        view.ensure_markup_source_pixels();
+                    }
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    view.queue_draw();
+                    if let Some(status) = view.markup_status() {
+                        view.emit_annotation_changed(status);
+                    }
+                    return;
+                }
                 view.ensure_markup_source_pixels();
                 let began = view
                     .state()
@@ -1256,6 +1296,30 @@ impl ImageView {
             #[weak(rename_to = view)]
             self,
             move |gesture, dx, dy| {
+                let is_select = view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select);
+                if is_select {
+                    let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
+                    let Some(transform) = view.view_transform() else {
+                        return;
+                    };
+                    let (Some(start), Some(current)) = (
+                        transform.source_point((start_x, start_y), true),
+                        transform.source_point((start_x + dx, start_y + dy), true),
+                    ) else {
+                        return;
+                    };
+                    if let Some(session) = view.state().annotation.as_mut() {
+                        session.move_selected(
+                            current.x - start.x,
+                            current.y - start.y,
+                            transform.source,
+                        );
+                    }
+                    view.queue_draw();
+                    return;
+                }
                 if !view.markup_has_draft() {
                     return;
                 }
@@ -1275,6 +1339,19 @@ impl ImageView {
             #[weak(rename_to = view)]
             self,
             move |_, _, _| {
+                if view
+                    .markup_status()
+                    .is_some_and(|status| status.tool == Tool::Select)
+                {
+                    if let Some(session) = view.state().annotation.as_mut() {
+                        session.end_move();
+                    }
+                    view.queue_draw();
+                    if let Some(status) = view.markup_status() {
+                        view.emit_annotation_changed(status);
+                    }
+                    return;
+                }
                 let minimum = view
                     .view_transform()
                     .map_or(3.0, |transform| transform.source_distance(3.0));
