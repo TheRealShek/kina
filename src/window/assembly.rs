@@ -77,8 +77,9 @@ impl App {
         control_bar.set_margin_start(12);
         control_bar.set_margin_end(12);
 
-        let (markup_hint_revealer, markup_status_label, markup_shortcut_label) =
+        let (markup_hint_revealer, markup_hint, markup_shortcut_label) =
             build_markup_status_cue();
+        markup_hint.set_accessible_role(gtk::AccessibleRole::Status);
         control_bar.append(&markup_hint_revealer);
 
         let inspector = build_markup_inspector();
@@ -284,10 +285,11 @@ impl App {
             rotation_controls: photo.rotation_controls,
             rotation_controls_separator: photo.rotation_controls_separator,
             rotation_status_label: photo.rotation_status_label,
+            reset_rotation_btn: photo.reset_rotation_btn.clone(),
             markup_separator: photo.markup_separator,
             markup_btn: photo.markup_btn,
             markup_hint_revealer,
-            markup_status_label,
+            markup_hint,
             markup_shortcut_label,
             markup_inspector_revealer: inspector.revealer,
             markup_inspector_tool_label: inspector.tool_label,
@@ -384,6 +386,7 @@ impl App {
             indicator_timer: TimerSlot::default(),
             toast_timer: TimerSlot::default(),
             undo_timer: TimerSlot::default(),
+            loading_timer: TimerSlot::default(),
             svg_timer: TimerSlot::default(),
             svg_renders: RefCell::new(ScanQueue::default()),
             markup_action: gio::SimpleAction::new(Action::Markup.name(), None),
@@ -1102,44 +1105,53 @@ impl App {
                 let plain_key = !mods.intersects(
                     gdk::ModifierType::CONTROL_MASK
                         | gdk::ModifierType::ALT_MASK
-                        | gdk::ModifierType::SUPER_MASK,
+                        | gdk::ModifierType::SUPER_MASK
+                        | gdk::ModifierType::SHIFT_MASK,
                 );
                 if app.view.is_marking_up() && plain_key {
-                    let is_user_bound = |accel: &str| app.cfg.binds.contains_key(accel);
-                    match key {
-                        gdk::Key::r | gdk::Key::R if !is_user_bound("r") => {
-                            app.view.set_markup_tool(MarkupTool::Redact);
-                            return glib::Propagation::Stop;
+                    let normalized = key.to_lower();
+                    let is_user_bound = app.cfg.binds.keys().any(|accel| {
+                        gtk::accelerator_parse(accel).is_some_and(|(parsed_key, parsed_mods)| {
+                            parsed_key.to_lower() == normalized
+                                && parsed_mods == gdk::ModifierType::empty()
+                        })
+                    });
+                    if !is_user_bound {
+                        match normalized {
+                            gdk::Key::r => {
+                                app.view.set_markup_tool(MarkupTool::Redact);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::bracketleft => {
+                                app.view.step_markup_stroke_size(-1);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::bracketright => {
+                                app.view.step_markup_stroke_size(1);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::_1 => {
+                                app.view.set_markup_palette_index(0);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::_2 => {
+                                app.view.set_markup_palette_index(1);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::_3 => {
+                                app.view.set_markup_palette_index(2);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::_4 => {
+                                app.view.set_markup_palette_index(3);
+                                return glib::Propagation::Stop;
+                            }
+                            gdk::Key::_5 => {
+                                app.view.set_markup_palette_index(4);
+                                return glib::Propagation::Stop;
+                            }
+                            _ => {}
                         }
-                        gdk::Key::bracketleft if !is_user_bound("bracketleft") => {
-                            app.view.step_markup_stroke_size(-1);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::bracketright if !is_user_bound("bracketright") => {
-                            app.view.step_markup_stroke_size(1);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_1 if !is_user_bound("1") => {
-                            app.view.set_markup_palette_index(0);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_2 if !is_user_bound("2") => {
-                            app.view.set_markup_palette_index(1);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_3 if !is_user_bound("3") => {
-                            app.view.set_markup_palette_index(2);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_4 if !is_user_bound("4") => {
-                            app.view.set_markup_palette_index(3);
-                            return glib::Propagation::Stop;
-                        }
-                        gdk::Key::_5 if !is_user_bound("5") => {
-                            app.view.set_markup_palette_index(4);
-                            return glib::Propagation::Stop;
-                        }
-                        _ => {}
                     }
                 }
                 if !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab)
@@ -1400,6 +1412,7 @@ fn build_status_area() -> (gtk::Box, gtk::Label, gtk::Label) {
     let status = gtk::Label::new(Some("Open a file or folder…"));
     status.set_wrap(true);
     status.set_justify(gtk::Justification::Center);
+    status.set_accessible_role(gtk::AccessibleRole::Status);
     status.add_css_class("status");
     let status_hint = gtk::Label::new(Some("Or drag and drop a photo or video here"));
     status_hint.set_wrap(true);
@@ -1604,6 +1617,7 @@ fn build_photo_controls() -> PhotoControls {
     let rotation_controls_separator = gtk::Separator::new(gtk::Orientation::Vertical);
     rotation_controls.append(&rotation_controls_separator);
     let rotation_status_label = gtk::Label::new(None);
+    rotation_status_label.set_accessible_role(gtk::AccessibleRole::Status);
     rotation_status_label.add_css_class("rotation-status");
     rotation_controls.append(&rotation_status_label);
     let reset_rotation_btn = gtk::Button::with_label("Reset");
@@ -2617,6 +2631,7 @@ fn viewer_menu_models(
         Some(&Action::Help.detailed_name()),
     );
     let trash = gio::Menu::new();
+    trash.append(Some("Undo"), Some(&Action::Undo.detailed_name()));
     trash.append(Some("Move to Trash"), Some(&Action::Trash.detailed_name()));
 
     let more = gio::Menu::new();
@@ -2806,6 +2821,7 @@ mod tests {
                 "View",
                 "Navigate",
                 "Keyboard Shortcuts",
+                "Undo",
                 "Move to Trash",
             ]
         );
@@ -2825,7 +2841,8 @@ mod tests {
             (0, Action::OpenFile),
             (1, Action::OpenFolder),
             (5, Action::Help),
-            (6, Action::Trash),
+            (6, Action::Undo),
+            (7, Action::Trash),
         ] {
             assert_eq!(
                 rows[index].1.as_deref(),

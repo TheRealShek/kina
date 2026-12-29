@@ -998,6 +998,8 @@ fn draw_redact(
                     (rh as f64 / bh as f64) * scale,
                 );
                 let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                // Clamp edge sampling so upscaling never blends transparent border pixels.
+                cr.source().set_extend(cairo::Extend::Pad);
                 let _ = cr.paint();
                 let _ = cr.restore();
             } else {

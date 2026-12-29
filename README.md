@@ -15,19 +15,27 @@ the way until you move the pointer or press `Tab`.
 
 ## What it does
 
-- Opens photos, animated images, SVGs, and videos in one shared folder list.
-- Lets you zoom, pan, rotate the view, and go fullscreen.
-- Plays videos with seek, speed, volume, audio track, and subtitle controls.
-- Moves files to trash with a short Undo that restores the exact version moved.
-- Saves rotations for supported image formats (lossless for JPEG) and stops if
-  the file changed on disk since you opened it. See
+- **One window for photos and videos:** opens stills, animated GIF/WebP/PNG,
+  SVGs, and videos in the same sorted folder list.
+- **Built to stay fast and light:** initializes GStreamer when you first open a
+  video, and keeps neighbor decoding inside a bounded memory cache
+  (`cache-budget-mb`).
+- **Full playback and view controls:** zoom, pan, rotate, fullscreen, video
+  seek, playback speed, volume, audio track and subtitle selection, and native
+  Wayland idle inhibition during playback where supported (with a GTK session
+  fallback).
+- **Safe file handling:** viewing and Quick Markup never touch source files.
+  Rotate Save writes atomically (lossless for JPEG), preserves owner,
+  permissions, access time, and `user.*` xattrs, and aborts if it detects a
+  source change before replacement. Trash Undo, when available, stays usable
+  for 60 seconds via `Ctrl+Z` or the menu, restores the exact entry moved, and
+  won't overwrite a recreated file. See
   [CONTRIBUTING.md](CONTRIBUTING.md#safety-rules-and-limits) for the exact
   guarantees.
-- Gives you Quick Markup to draw boxes and arrows on a still image and copy the
-  result to your clipboard without touching the original file.
-
-Viewing and Quick Markup never touch source files. Files change only when you
-save a rotation, move them to trash, or undo a trash.
+- **Quick Markup:** draw boxes and arrows on a still image and copy the result
+  to your clipboard without modifying the original.
+- **Offline by design:** no library, no database, no private on-disk cache, no
+  background daemon, and no network access.
 
 ## Install
 
@@ -93,9 +101,10 @@ list every active shortcut. Side arrows appear only when a folder has multiple
 files.
 
 The bottom bar adapts to the current file: still images show zoom, rotation,
-and `Markup` controls (plus `Reset` and `Save rotation to file` after rotating
-an editable format); videos show playback, timeline, speed, volume, and
-`Tracks`.
+and `Markup` controls (rotating reveals a preview or view-only status,
+`Reset`, and `Save rotation to file` for editable formats); videos show
+playback, timeline, speed, volume, and `Tracks`. Hold the middle mouse button
+to drag the window at any zoom, or middle-click to toggle fit and actual size.
 
 | Key or gesture | What it does |
 | --- | --- |

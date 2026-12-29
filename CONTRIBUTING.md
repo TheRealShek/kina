@@ -77,7 +77,8 @@ or generation has moved on.
   are atomic and preserve owner, group, Unix permissions, access time, and
   `user.*` extended attributes. Before replacing, Kina rechecks source device,
   inode, size, nanosecond mtime/ctime, and path entry; detected conflicts abort
-  without replacing.
+  without replacing. Because the recheck and atomic rename aren't a single
+  transaction, a concurrent edit between them can still be overwritten.
 - **Trash and Undo:** Trash stays disabled while a destination is loading. Undo
   tracks the exact trash entry from that operation (never matching by path or
   timestamp), stages it on the trash filesystem, and never overwrites a file
@@ -146,7 +147,7 @@ rpmspec -P packaging/fedora/kina.spec >/dev/null
 Close any running Kina instance before testing a new build, because
 single-instance activation forwards requests to the existing process.
 Keyboard, pointer, clipboard, and visual behavior still need a manual check
-in a GNOME Wayland session.
+in a Wayland session (GNOME is the reference target).
 
 ### Extra Wayland stress and regression checks
 

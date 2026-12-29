@@ -869,10 +869,12 @@ impl ImageView {
         self.update_markup_session(|session| session.set_text_style(style));
     }
 
-    pub(crate) fn add_markup_text(&self, anchor: Point, text: String) {
+    pub(crate) fn add_markup_text(&self, anchor: Point, text: String) -> bool {
+        let mut added = false;
         self.update_markup_session(|session| {
-            session.add_text(anchor, text);
+            added = session.add_text(anchor, text) == crate::annotation::CommitResult::Added;
         });
+        added
     }
 
     fn update_markup_session(&self, update: impl FnOnce(&mut Session)) {
