@@ -435,10 +435,9 @@ impl Session {
     }
 
     pub(crate) fn set_tool(&mut self, tool: Tool) {
+        self.end_move();
         self.tool = tool;
         self.draft = None;
-        self.move_snapshot = None;
-        self.move_start_shape = None;
         if tool != Tool::Select {
             self.selected = None;
         }
@@ -630,18 +629,23 @@ impl Session {
         self.text_style = style;
     }
 
-    pub(crate) fn hit_test(&self, point: Point, source_min_dim: f64, pad: f64) -> Option<usize> {
+    pub(crate) fn hit_test(
+        &self,
+        point: Point,
+        source_size: (f64, f64),
+        pad: f64,
+    ) -> Option<usize> {
         let pad = pad.max(6.0);
         for (idx, shape) in self.shapes.iter().enumerate().rev() {
-            if shape_hit(shape, point, source_min_dim, pad) {
+            if shape_hit(shape, point, source_size, pad) {
                 return Some(idx);
             }
         }
         None
     }
 
-    pub(crate) fn begin_select(&mut self, point: Point, source_min_dim: f64, pad: f64) -> bool {
-        if let Some(idx) = self.hit_test(point, source_min_dim, pad) {
+    pub(crate) fn begin_select(&mut self, point: Point, source_size: (f64, f64), pad: f64) -> bool {
+        if let Some(idx) = self.hit_test(point, source_size, pad) {
             self.selected = Some(idx);
             self.move_snapshot = Some(self.shapes.clone());
             self.move_start_shape = Some(self.shapes[idx].clone());
@@ -826,11 +830,17 @@ impl Session {
         match edit {
             UndoEdit::RemoveLast => {
                 self.shapes.pop();
+                if self.selected.is_some_and(|idx| idx >= self.shapes.len()) {
+                    self.selected = None;
+                }
             }
-            UndoEdit::Restore(shapes) => self.shapes = shapes,
-        }
-        if self.selected.is_some_and(|idx| idx >= self.shapes.len()) {
-            self.selected = None;
+            UndoEdit::Restore(shapes) => {
+                self.shapes = shapes;
+                // Restoring a snapshot can reorder or reinsert shapes at old indices.
+                self.selected = None;
+                self.move_snapshot = None;
+                self.move_start_shape = None;
+            }
         }
         true
     }
@@ -947,7 +957,7 @@ pub(crate) fn append(
         if let Some(idx) = session.selected
             && let Some(shape) = session.shapes.get(idx)
         {
-            let (x0, y0, x1, y1) = shape_bounds(shape, min_dim);
+            let (x0, y0, x1, y1) = shape_bounds(shape, source_size);
             let pad = 6.0 * display_scale;
             let sx = x0 * display_scale - pad;
             let sy = y0 * display_scale - pad;
@@ -981,7 +991,8 @@ fn shape_tool(kind: &ShapeKind) -> Tool {
     }
 }
 
-fn shape_bounds(shape: &Shape, source_min_dim: f64) -> (f64, f64, f64, f64) {
+fn shape_bounds(shape: &Shape, source_size: (f64, f64)) -> (f64, f64, f64, f64) {
+    let source_min_dim = source_size.0.min(source_size.1).max(1.0);
     match &shape.kind {
         ShapeKind::Box { start, end, .. }
         | ShapeKind::Arrow { start, end }
@@ -1011,9 +1022,15 @@ fn shape_bounds(shape: &Shape, source_min_dim: f64) -> (f64, f64, f64, f64) {
         ShapeKind::Text { anchor, text, .. } => {
             let font_px =
                 (source_min_dim * 0.032).clamp(16.0, 56.0) * shape.stroke_size.scale_factor();
-            let width = (text.chars().count().max(1) as f64) * font_px * 0.62;
-            let height = font_px * 1.25;
-            (anchor.x, anchor.y, anchor.x + width, anchor.y + height)
+            let pad_x = font_px * 0.45;
+            let pad_y = font_px * 0.28;
+            let width = (text.chars().count().max(1) as f64) * font_px * 0.62 + pad_x * 2.0;
+            let height = font_px * 1.25 + pad_y * 2.0;
+            let max_x = (source_size.0 - width + pad_x).max(pad_x);
+            let max_y = (source_size.1 - height + pad_y).max(pad_y);
+            let x = anchor.x.clamp(pad_x, max_x) - pad_x;
+            let y = anchor.y.clamp(pad_y, max_y) - pad_y;
+            (x, y, x + width, y + height)
         }
     }
 }
@@ -1031,7 +1048,9 @@ fn dist_to_segment(point: Point, a: Point, b: Point) -> f64 {
     (point.x - proj_x).hypot(point.y - proj_y)
 }
 
-fn shape_hit(shape: &Shape, point: Point, source_min_dim: f64, pad: f64) -> bool {
+fn shape_hit(shape: &Shape, point: Point, source_size: (f64, f64), pad: f64) -> bool {
+    let source_min_dim = source_size.0.min(source_size.1).max(1.0);
+    let base_stroke = (source_min_dim * 0.005).clamp(4.0, 16.0) * shape.stroke_size.scale_factor();
     match &shape.kind {
         ShapeKind::Box { start, end, .. } | ShapeKind::Redact { start, end, .. } => {
             let x0 = start.x.min(end.x) - pad;
@@ -1040,18 +1059,44 @@ fn shape_hit(shape: &Shape, point: Point, source_min_dim: f64, pad: f64) -> bool
             let y1 = start.y.max(end.y) + pad;
             point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1
         }
-        ShapeKind::Arrow { start, end } => dist_to_segment(point, *start, *end) <= pad + 4.0,
+        ShapeKind::Arrow { start, end } => {
+            let hit_pad = pad + base_stroke * 0.5;
+            if dist_to_segment(point, *start, *end) <= hit_pad {
+                return true;
+            }
+            let dx = end.x - start.x;
+            let dy = end.y - start.y;
+            let length = dx.hypot(dy);
+            if length <= f64::EPSILON {
+                return false;
+            }
+            let angle = dy.atan2(dx);
+            let head = (base_stroke * 4.5).min(length * 0.45);
+            let wing = std::f64::consts::FRAC_PI_6;
+            [
+                angle + std::f64::consts::PI - wing,
+                angle + std::f64::consts::PI + wing,
+            ]
+            .into_iter()
+            .any(|direction| {
+                let tip = Point::new(
+                    end.x + head * direction.cos(),
+                    end.y + head * direction.sin(),
+                );
+                dist_to_segment(point, *end, tip) <= hit_pad
+            })
+        }
         ShapeKind::Pen { points } | ShapeKind::Highlight { points } => {
             let hit_pad = match shape.kind {
-                ShapeKind::Highlight { .. } => pad + 14.0,
-                _ => pad + 6.0,
+                ShapeKind::Highlight { .. } => pad + base_stroke * 2.1,
+                _ => pad + base_stroke * 0.5 + 4.0,
             };
             points
                 .windows(2)
                 .any(|pair| dist_to_segment(point, pair[0], pair[1]) <= hit_pad)
         }
         ShapeKind::Text { .. } => {
-            let (x0, y0, x1, y1) = shape_bounds(shape, source_min_dim);
+            let (x0, y0, x1, y1) = shape_bounds(shape, source_size);
             point.x >= x0 - pad && point.x <= x1 + pad && point.y >= y0 - pad && point.y <= y1 + pad
         }
     }
@@ -1059,8 +1104,7 @@ fn shape_hit(shape: &Shape, point: Point, source_min_dim: f64, pad: f64) -> bool
 
 fn translate_shape(shape: &mut Shape, dx: f64, dy: f64, source_size: (f64, f64)) {
     let (img_w, img_h) = source_size;
-    let min_dim = img_w.min(img_h).max(1.0);
-    let (x0, y0, x1, y1) = shape_bounds(shape, min_dim);
+    let (x0, y0, x1, y1) = shape_bounds(shape, source_size);
     let clamped_dx = dx.clamp(-x0, (img_w - x1).max(-x0));
     let clamped_dy = dy.clamp(-y0, (img_h - y1).max(-y0));
 
@@ -1815,7 +1859,7 @@ mod tests {
         assert_eq!(session.commit(3.0), CommitResult::Added);
 
         session.set_tool(Tool::Select);
-        assert!(session.begin_select(point(25.0, 25.0), 200.0, 6.0));
+        assert!(session.begin_select(point(25.0, 25.0), (200.0, 200.0), 6.0));
         assert_eq!(session.status().selected, Some(0));
 
         session.move_selected(20.0, 10.0, (200.0, 200.0));
@@ -1840,12 +1884,13 @@ mod tests {
         }
 
         // Delete selected and undo delete.
-        assert!(session.begin_select(point(20.0, 20.0), 200.0, 6.0));
+        assert!(session.begin_select(point(20.0, 20.0), (200.0, 200.0), 6.0));
         assert!(session.delete_selected());
         assert_eq!(session.status().shape_count, 0);
         assert_eq!(session.status().selected, None);
         assert!(session.undo());
         assert_eq!(session.status().shape_count, 1);
+        assert_eq!(session.status().selected, None);
     }
 
     #[test]

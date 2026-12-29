@@ -1254,8 +1254,8 @@ impl App {
             return;
         }
         if self.controls_stack.visible_child_name().as_deref() == Some("markup") {
-            let narrow_copy = width > 0 && width < 580;
-            let stack_markup = width > 0 && width < 420;
+            let narrow_copy = width > 0 && width < 620;
+            let stack_markup = width > 0 && width < 520;
             self.markup_copy_label.set_visible(!narrow_copy);
             self.markup_controls.set_orientation(if stack_markup {
                 gtk::Orientation::Vertical
@@ -2089,10 +2089,16 @@ impl App {
         self.view.set_markup_preview_text(None);
         let max_x = (self.view.width() - 220).max(12);
         let max_y = (self.view.height() - 160).max(12);
+        // Offset the entry below (or above near the bottom edge) so it never hides the live preview.
+        let target_y = if widget_y + 84.0 > f64::from(max_y) {
+            widget_y - 46.0
+        } else {
+            widget_y + 38.0
+        };
         self.markup_text_entry
             .set_margin_start((widget_x.round() as i32).clamp(12, max_x));
         self.markup_text_entry
-            .set_margin_top((widget_y.round() as i32).clamp(12, max_y));
+            .set_margin_top((target_y.round() as i32).clamp(12, max_y));
         self.markup_text_entry.set_visible(true);
         self.markup_text_entry.grab_focus();
     }

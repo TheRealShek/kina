@@ -1260,13 +1260,11 @@ impl ImageView {
                         gesture.set_state(gtk::EventSequenceState::Denied);
                         return;
                     };
-                    let min_dim = transform.source.0.min(transform.source.1).max(1.0);
                     let pad = transform.source_distance(10.0);
-                    let hit = view
-                        .state()
-                        .annotation
-                        .as_mut()
-                        .is_some_and(|session| session.begin_select(point, min_dim, pad));
+                    let hit =
+                        view.state().annotation.as_mut().is_some_and(|session| {
+                            session.begin_select(point, transform.source, pad)
+                        });
                     if hit {
                         view.ensure_markup_source_pixels();
                     }
