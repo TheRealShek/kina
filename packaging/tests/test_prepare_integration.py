@@ -56,7 +56,8 @@ class GitPreparationTests(unittest.TestCase):
                         body = Path(args[args.index('--body-file') + 1]).read_text()
                         self.assertTrue(body.startswith('**Release preparation:** v9.0.0\n\n'))
                         self.assertIn('Fix image & video handling', body)
-                        for heading in ('**Problem:**', '**Solution:**', '**Tests:**', '**Issue:**', '**Note:**'):
+                        for heading in ('## Breaking changes', '## Motivation and impact', '## What changed',
+                                        '## Validation and results', '## Tradeoffs and risk'):
                             self.assertNotIn(heading, body)
                         return 'https://github.com/owner/repo/pull/1'
                     return original_run(*args)
