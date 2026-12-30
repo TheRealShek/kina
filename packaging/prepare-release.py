@@ -155,10 +155,9 @@ def prepare(version, description):
     release.run('git', '-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
                 'commit', '-m', f'chore(release): prepare {tag}')
     release.run('git', 'push', 'origin', f'HEAD:refs/heads/{branch}')
-    template = Path('.github/pull_request_template.md').read_text()
-    body = template + (f'\n**Release preparation:** {tag}\n\n{description}\n\n'
-                       'Metadata only. Approve workflows to run if GitHub requests it; review required CI before merging. '
-                       'After merge, approve the protected signing job. Publication remains manual after exact RPM validation.\n')
+    body = (f'**Release preparation:** {tag}\n\n{description}\n\n'
+            'Metadata only. Approve workflows to run if GitHub requests it; review required CI before merging. '
+            'After merge, approve the protected signing job. Publication remains manual after exact RPM validation.\n')
     with tempfile.NamedTemporaryFile(mode='w', suffix='.md') as stream:
         stream.write(body)
         stream.flush()

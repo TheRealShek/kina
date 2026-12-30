@@ -53,6 +53,11 @@ class GitPreparationTests(unittest.TestCase):
                 def run(*args):
                     if args[:3] == ('gh', 'pr', 'create'):
                         self.assertEqual(args[args.index('--base') + 1], 'main')
+                        body = Path(args[args.index('--body-file') + 1]).read_text()
+                        self.assertTrue(body.startswith('**Release preparation:** v9.0.0\n\n'))
+                        self.assertIn('Fix image & video handling', body)
+                        for heading in ('**Problem:**', '**Solution:**', '**Tests:**', '**Issue:**', '**Note:**'):
+                            self.assertNotIn(heading, body)
                         return 'https://github.com/owner/repo/pull/1'
                     return original_run(*args)
                 with patch.object(p.release, 'pages', return_value=[]), patch.object(p.release, 'release', return_value=None), patch.object(p.release, 'run', side_effect=run), contextlib.redirect_stdout(io.StringIO()):
