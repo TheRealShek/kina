@@ -230,6 +230,7 @@ pub(crate) struct App {
     /// Created on the first video (lazy GStreamer init, NFR-1.1) and
     /// reused; `None` also while videos have never been opened.
     player: RefCell<Option<Rc<Player>>>,
+    video_init: RefCell<Option<gio::JoinHandle<Result<(), glib::Error>>>>,
     operations: RefCell<OperationCoordinator>,
     presented: Cell<bool>,
     // Widgets and timers.
@@ -412,18 +413,22 @@ impl App {
         if self.media.borrow().detached() {
             self.clear_media();
         }
-        self.present_default();
         self.cancel_open_decode();
-        let Some(job) = self.open_scans.borrow_mut().request(path.to_path_buf()) else {
+        let request = self.open_scans.borrow_mut().request(path.to_path_buf());
+        let Some(job) = request else {
+            self.present_default();
             return;
         };
         let weak = Rc::downgrade(self);
         let sort = self.cfg.sort;
+        let requested = job.request.clone();
+        let scan = Self::scan_open(weak.clone(), job, sort, !self.presented.get());
+        self.present_default();
         glib::spawn_future_local(async move {
-            let mut job = job;
+            let mut requested_path = requested;
+            let mut scan = scan;
             loop {
-                let requested_path = job.request.clone();
-                let result = Self::scan_open(&weak, job, sort).await;
+                let result = scan.await;
                 let Some(app) = weak.upgrade() else { return };
                 let (current, next) = app.open_scans.borrow_mut().finish();
                 if app.shutting_down.get() {
@@ -450,7 +455,8 @@ impl App {
                     }
                 }
                 let Some(next) = next else { break };
-                job = next;
+                requested_path = next.request.clone();
+                scan = Self::scan_open(weak.clone(), next, sort, false);
             }
         });
     }
@@ -632,6 +638,7 @@ impl App {
             self.presented.set(true);
         }
         self.win.present();
+        crate::applog!("startup: window presented");
     }
 
     // ----- showing images ----------------------------------------------
@@ -823,6 +830,7 @@ impl App {
         let Some(job) = self.sidecar_scans.borrow_mut().request(destination) else {
             return;
         };
+        let mut video_init = self.video_init.take();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut job = job;
@@ -832,6 +840,16 @@ impl App {
                     player::matching_sidecar_cancellable(&job.request.path, &job.cancelled)
                 })
                 .await;
+                // A new image open must never wait for a cold plugin registry scan.
+                if let Some(init) = video_init.take() {
+                    match init.await {
+                        Ok(Ok(())) => crate::applog!("startup: GStreamer initialized"),
+                        Ok(Err(error)) => {
+                            crate::applog!("startup: GStreamer initialization failed: {error}")
+                        }
+                        Err(_) => eprintln!("kina: GStreamer initialization worker failed"),
+                    }
+                }
                 let Some(app) = weak.upgrade() else { return };
                 let (current, next) = app.sidecar_scans.borrow_mut().finish();
                 if app.shutting_down.get() {
@@ -2662,10 +2680,22 @@ impl App {
     }
 
     fn start_decodes(self: &Rc<Self>) {
+        self.start_with_initial(None);
+    }
+
+    fn start_with_initial(self: &Rc<Self>, mut initial: Option<loader::InitialFrame>) {
         loop {
+            if !self.sized_from_media.get() && self.decodes.borrow().foreground_active() {
+                break;
+            }
             let Some(job) = self.decodes.borrow_mut().start() else {
                 break;
             };
+            let prepared = initial.take();
+            if let Some(frame) = &prepared {
+                let cancel = frame.cancel.clone();
+                job.cancellable.connect_cancelled(move |_| cancel.cancel());
+            }
             let weak = Rc::downgrade(self);
             glib::spawn_future_local(async move {
                 let result = loader::decode(
@@ -2684,6 +2714,7 @@ impl App {
                             .is_neighbor(&job.path)
                             .then(|| app.cache.neighbor_budget(&job.path))
                     },
+                    prepared,
                 )
                 .await;
                 let Some(app) = weak.upgrade() else { return };

@@ -143,6 +143,12 @@ impl<T> Scheduler<T> {
         Some(job)
     }
 
+    pub(crate) fn foreground_active(&self) -> bool {
+        self.active
+            .iter()
+            .any(|active| matches!(active.interest, Some(Interest::Foreground(_))))
+    }
+
     pub(crate) fn is_neighbor(&self, path: &Path) -> bool {
         self.active.iter().any(|active| {
             active.job.path == path && matches!(active.interest, Some(Interest::Neighbor))

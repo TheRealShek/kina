@@ -74,6 +74,61 @@ impl Decoded {
     }
 }
 
+async fn load(path: &Path, cancellable: &gio::Cancellable) -> Result<glycin::Image, DecodeError> {
+    let file = gio::File::for_path(path);
+    let mut loader = glycin::Loader::new(file);
+    loader.cancellable(cancellable.clone());
+    loader
+        .load()
+        .await
+        .map_err(|source| DecodeError::Load(Box::new(source)))
+}
+
+type LoadedImage = (glycin::Image, Option<glycin::Frame>);
+
+pub(crate) struct InitialFrame {
+    pub(crate) cancel: gio::Cancellable,
+    started: std::time::Instant,
+    task: gio::JoinHandle<Result<LoadedImage, DecodeError>>,
+}
+
+fn is_svg(mime: &str) -> bool {
+    matches!(mime, "image/svg+xml" | "image/svg+xml-compressed")
+}
+
+/// Decode the launch file while GTK realizes the window. SVG needs its real
+/// viewport, and texture construction stays on the GTK thread.
+pub(crate) fn start_initial(path: PathBuf) -> InitialFrame {
+    let started = std::time::Instant::now();
+    let cancel = gio::Cancellable::new();
+    let worker_cancel = cancel.clone();
+    let task = gio::spawn_blocking(move || {
+        let context = gtk4::glib::MainContext::new();
+        context.block_on(async {
+            crate::applog!("startup: loading launch image");
+            let image = load(&path, &worker_cancel).await?;
+            let frame = if is_svg(&image.mime_type().to_string()) {
+                None
+            } else {
+                Some(
+                    image
+                        .next_frame()
+                        .await
+                        .map_err(|source| DecodeError::FirstFrame(Box::new(source)))?,
+                )
+            };
+            crate::applog!("startup: launch image ready");
+            Ok((image, frame))
+        })
+    });
+
+    InitialFrame {
+        cancel,
+        started,
+        task,
+    }
+}
+
 /// Check the latest demand after loading metadata. A promoted neighbor must
 /// always get its full frame, regardless of the speculative byte budget.
 pub(crate) async fn decode(
@@ -81,22 +136,28 @@ pub(crate) async fn decode(
     cancellable: &gio::Cancellable,
     svg_size: impl FnOnce((f64, f64)) -> (u32, u32),
     neighbor_budget: impl FnOnce() -> Option<usize>,
+    initial: Option<InitialFrame>,
 ) -> Result<Option<(Rc<Decoded>, String)>, DecodeError> {
     #[cfg(test)]
     if let Some(gate) = slow_test_gate(path) {
         use gio::prelude::CancellableExtManual;
         gate.future().await;
     }
-    let started = std::time::Instant::now();
-    let file = gio::File::for_path(path);
-    let mut loader = glycin::Loader::new(file);
-    loader.cancellable(cancellable.clone());
-    let image = loader
-        .load()
-        .await
-        .map_err(|source| DecodeError::Load(Box::new(source)))?;
+    let started = initial
+        .as_ref()
+        .map_or_else(std::time::Instant::now, |frame| frame.started);
+    let (image, early_frame) = match initial {
+        Some(initial) => match initial.task.await {
+            Ok(result) => result?,
+            Err(_) => {
+                eprintln!("kina: initial decoder worker failed, retrying");
+                (load(path, cancellable).await?, None)
+            }
+        },
+        None => (load(path, cancellable).await?, None),
+    };
     let mime = image.mime_type().to_string();
-    let is_svg = matches!(mime.as_str(), "image/svg+xml" | "image/svg+xml-compressed");
+    let is_svg = is_svg(&mime);
     let details = image.details();
     let dimensions = (details.width(), details.height());
     let nominal = is_svg
@@ -119,7 +180,9 @@ pub(crate) async fn decode(
         }
     }
 
-    let frame = if let Some((width, height)) = target.filter(|_| target != nominal) {
+    let frame = if let Some(frame) = early_frame {
+        Ok(frame)
+    } else if let Some((width, height)) = target.filter(|_| target != nominal) {
         match image
             .specific_frame(glycin::FrameRequest::new().scale(width, height))
             .await
