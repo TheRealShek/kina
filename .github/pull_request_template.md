@@ -8,7 +8,7 @@ Remove optional sections that do not apply.
 -->
 
 ## Breaking changes
-<!-- Optional. Put breaking changes and migration steps here. Remove this section when there are none. -->
+<!-- Required. Put breaking changes and migration steps here. Otherwise write "None". -->
 
 ## Motivation and impact
 <!-- Required. State what is broken or missing, who or what it hits, and why this change matters in one short paragraph. -->
