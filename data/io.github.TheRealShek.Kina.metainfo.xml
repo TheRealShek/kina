@@ -35,6 +35,9 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.3.0" date="2026-12-30">
+      <description><p>Quick Markup v2, streamlined OSD controls, faster startup and navigation</p></description>
+    </release>
     <release version="1.2.0" date="2026-12-20">
       <description><p>Rebrand open-mpv to Kina with legacy migration support</p></description>
     </release>
