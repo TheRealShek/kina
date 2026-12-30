@@ -110,6 +110,7 @@ TESTS=(
   window::decode_tests::folder_cleanup_rejects_late_decodes_and_preserves_operations
   window::decode_tests::folder_replacement_releases_cached_images
   window::decode_tests::pending_rename_survives_deletion_and_a_second_rename
+  window::decode_tests::unused_launch_work_is_cancelled
   window::decode_tests::launch_prioritizes_selected_image_and_rejects_superseded_frames
   window::decode_tests::prefetch_budget_never_blocks_a_foreground_decode
   window::decode_tests::rapid_navigation_bounds_slow_decodes

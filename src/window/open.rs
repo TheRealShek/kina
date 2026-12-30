@@ -14,7 +14,8 @@ use super::{
 };
 
 impl App {
-    /// Resolve symlinks before either worker starts. A result may only cross
+    /// Start resolving immediately so launch decoding or GStreamer initialization
+    /// can overlap window setup. A result may only cross
     /// the folder boundary if the source stayed unchanged throughout the scan.
     pub(super) fn scan_open(
         weak: Weak<Self>,
@@ -33,6 +34,11 @@ impl App {
                 .then(|| path.symlink_metadata().ok())
                 .flatten()
                 .filter(|metadata| metadata.is_file());
+            let launch_video = initial && config::is_video(&path) && path.is_file();
+            if job.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+
             let candidate = before.as_ref().map(|_| path.clone());
 
             let prepared = candidate
@@ -40,8 +46,7 @@ impl App {
                 .filter(|_| initial)
                 .map(|path| loader::start_initial(path.clone()));
 
-            let video = (initial && config::is_video(&path) && path.is_file())
-                .then(|| gio::spawn_blocking(gstreamer::init));
+            let video = launch_video.then(|| gio::spawn_blocking(gstreamer::init));
 
             // Start scanning without waiting for GTK to finish its first allocation.
             let scan = gio::spawn_blocking(move || {
@@ -72,6 +77,7 @@ impl App {
             }
 
             if video.is_some()
+                && !cancelled.load(Ordering::Relaxed)
                 && let Some(app) = weak.upgrade()
             {
                 app.video_init.replace(video);

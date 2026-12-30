@@ -1313,6 +1313,31 @@ fn rotation_save_feedback_scopes_to_path_across_navigation_and_refresh() {
 
 #[test]
 #[ignore = "requires an isolated Wayland session; run separately"]
+fn unused_launch_work_is_cancelled() {
+    let app = edit_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("first.png");
+    write_test_image(&image, 11);
+    let prepared = loader::start_initial(image);
+    let cancel = prepared.cancel.clone();
+    app.start_with_initial(Some(prepared));
+    assert!(cancel.is_cancelled());
+
+    let video = dir.path().join("first.mp4");
+    std::fs::write(&video, []).unwrap();
+    let mut queue = ScanQueue::default();
+    let job = queue.request(video).unwrap();
+    let scan = App::scan_open(Rc::downgrade(&app), job, app.cfg.sort, true);
+    queue.cancel_all();
+    glib::MainContext::default().block_on(scan).unwrap();
+    assert!(app.video_init.borrow().is_none());
+
+    app.shutdown();
+    app.win.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland session; run separately"]
 fn launch_prioritizes_selected_image_and_rejects_superseded_frames() {
     let app = edit_test_app();
     let dir = tempfile::tempdir().unwrap();

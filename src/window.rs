@@ -847,7 +847,9 @@ impl App {
                         Ok(Err(error)) => {
                             crate::applog!("startup: GStreamer initialization failed: {error}")
                         }
-                        Err(_) => eprintln!("kina: GStreamer initialization worker failed"),
+                        Err(error) => {
+                            eprintln!("kina: GStreamer initialization worker failed: {error:?}")
+                        }
                     }
                 }
                 let Some(app) = weak.upgrade() else { return };
@@ -2685,6 +2687,7 @@ impl App {
 
     fn start_with_initial(self: &Rc<Self>, mut initial: Option<loader::InitialFrame>) {
         loop {
+            // Keep speculative neighbors off the first frame’s critical path.
             if !self.sized_from_media.get() && self.decodes.borrow().foreground_active() {
                 break;
             }
@@ -2725,6 +2728,10 @@ impl App {
                     app.start_decodes();
                 }
             });
+        }
+
+        if let Some(unused) = initial {
+            unused.cancel.cancel();
         }
     }
 

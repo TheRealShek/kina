@@ -107,7 +107,7 @@ pub(crate) fn start_initial(path: PathBuf) -> InitialFrame {
         context.block_on(async {
             crate::applog!("startup: loading launch image");
             let image = load(&path, &worker_cancel).await?;
-            let frame = if is_svg(&image.mime_type().to_string()) {
+            let frame = if is_svg(image.mime_type().as_str()) {
                 None
             } else {
                 Some(
@@ -149,8 +149,14 @@ pub(crate) async fn decode(
     let (image, early_frame) = match initial {
         Some(initial) => match initial.task.await {
             Ok(result) => result?,
-            Err(_) => {
-                eprintln!("kina: initial decoder worker failed, retrying");
+            Err(error) => {
+                use gio::prelude::CancellableExt;
+
+                eprintln!("kina: initial decoder worker failed: {error:?}");
+                if cancellable.is_cancelled() {
+                    return Ok(None);
+                }
+
                 (load(path, cancellable).await?, None)
             }
         },
