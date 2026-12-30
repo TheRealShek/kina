@@ -8,7 +8,7 @@ Remove optional sections that do not apply.
 -->
 
 ## Breaking changes
-<!-- Required. Put breaking changes and migration steps here. Otherwise write "None". -->
+<!-- Required. Put breaking changes and migration steps here. Check for renamed/removed flags, config keys, shortcuts, changed defaults, or incompatible file/storage formats before writing "None". -->
 
 ## Motivation and impact
 <!-- Required. State what is broken or missing, who or what it hits, and why this change matters in one short paragraph. -->
