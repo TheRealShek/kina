@@ -7,18 +7,24 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{App, DecodeTarget, Folder, MediaState, OpenOutcome, Opening, config, fileops, gio};
+use gtk4::gio::prelude::CancellableExt;
+
+use super::{
+    App, DecodeTarget, Folder, MediaState, OpenOutcome, Opening, config, fileops, gio, loader,
+};
 
 impl App {
-    /// Resolve symlinks before either worker starts. A result may only cross
+    /// Start resolving immediately so launch decoding or GStreamer initialization
+    /// can overlap window setup. A result may only cross
     /// the folder boundary if the source stayed unchanged throughout the scan.
-    pub(super) async fn scan_open(
-        weak: &Weak<Self>,
+    pub(super) fn scan_open(
+        weak: Weak<Self>,
         job: ScanJob<PathBuf>,
         sort: config::Sort,
-    ) -> std::thread::Result<(OpenOutcome, bool)> {
+        initial: bool,
+    ) -> impl Future<Output = std::thread::Result<(OpenOutcome, bool)>> {
         let cancelled = job.cancelled.clone();
-        let Some((candidate, scan)) = gio::spawn_blocking(move || {
+        let resolve = gio::spawn_blocking(move || {
             if job.cancelled.load(Ordering::Relaxed) {
                 return None;
             }
@@ -28,7 +34,19 @@ impl App {
                 .then(|| path.symlink_metadata().ok())
                 .flatten()
                 .filter(|metadata| metadata.is_file());
+            let launch_video = initial && config::is_video(&path) && path.is_file();
+            if job.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+
             let candidate = before.as_ref().map(|_| path.clone());
+
+            let prepared = candidate
+                .as_ref()
+                .filter(|_| initial)
+                .map(|path| loader::start_initial(path.clone()));
+
+            let video = launch_video.then(|| gio::spawn_blocking(gstreamer::init));
 
             // Start scanning without waiting for GTK to finish its first allocation.
             let scan = gio::spawn_blocking(move || {
@@ -41,25 +59,43 @@ impl App {
                 };
                 (outcome, unchanged)
             });
-            Some((candidate, scan))
-        })
-        .await?
-        else {
-            return Ok((OpenOutcome::Cancelled, false));
-        };
+            Some((candidate, prepared, video, scan))
+        });
 
-        if let Some(path) = candidate
-            && !cancelled.load(Ordering::Relaxed)
-            && let Some(app) = weak.upgrade()
-        {
-            app.begin_open_decode(&path);
+        async move {
+            let Some((candidate, prepared, video, scan)) = resolve.await? else {
+                return Ok((OpenOutcome::Cancelled, false));
+            };
+
+            if let Some(path) = candidate
+                && !cancelled.load(Ordering::Relaxed)
+                && let Some(app) = weak.upgrade()
+            {
+                app.begin_open_decode(&path, prepared);
+            } else if let Some(frame) = prepared {
+                frame.cancel.cancel();
+            }
+
+            if video.is_some()
+                && !cancelled.load(Ordering::Relaxed)
+                && let Some(app) = weak.upgrade()
+            {
+                app.video_init.replace(video);
+            }
+            scan.await
         }
-        scan.await
     }
 
-    pub(super) fn begin_open_decode(self: &Rc<Self>, path: &Path) {
+    pub(super) fn begin_open_decode(
+        self: &Rc<Self>,
+        path: &Path,
+        prepared: Option<loader::InitialFrame>,
+    ) {
         // Keep an existing loading destination functional until the scan commits.
         if self.cache.contains(path) || matches!(*self.media.borrow(), MediaState::Loading { .. }) {
+            if let Some(frame) = prepared {
+                frame.cancel.cancel();
+            }
             return;
         }
 
@@ -71,7 +107,7 @@ impl App {
         decodes.cancel_all();
         decodes.replace(Some((path.to_owned(), DecodeTarget::Opening)), []);
         drop(decodes);
-        self.start_decodes();
+        self.start_with_initial(prepared);
     }
 
     pub(super) fn cancel_open_decode(&self) {

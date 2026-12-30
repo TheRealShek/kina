@@ -92,6 +92,7 @@ TIMER_TESTS=(
 )
 TESTS=(
   viewer::tests::pan_feedback_tracks_geometry_and_media_lifecycle
+  window::assembly::tests::deferred_menu_opens_with_live_items_and_reuses_popover
   window::assembly::tests::bundled_icons_render_monochrome_across_themes_and_scales
   window::tests::middle_button_moves_window_and_click_toggles_only_on_release
   window::tests::subtitle_failure_clears_video_controls_and_idle_inhibition
@@ -109,6 +110,8 @@ TESTS=(
   window::decode_tests::folder_cleanup_rejects_late_decodes_and_preserves_operations
   window::decode_tests::folder_replacement_releases_cached_images
   window::decode_tests::pending_rename_survives_deletion_and_a_second_rename
+  window::decode_tests::unused_launch_work_is_cancelled
+  window::decode_tests::launch_prioritizes_selected_image_and_rejects_superseded_frames
   window::decode_tests::prefetch_budget_never_blocks_a_foreground_decode
   window::decode_tests::rapid_navigation_bounds_slow_decodes
   window::decode_tests::refused_seek_shows_feedback_and_reconciles_transport

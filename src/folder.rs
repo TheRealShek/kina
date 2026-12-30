@@ -156,7 +156,10 @@ impl Folder {
                 continue;
             }
             entries.push(Entry {
-                name: file_name.to_string_lossy().into(),
+                name: file_name
+                    .into_string()
+                    .unwrap_or_else(|name| name.to_string_lossy().into_owned())
+                    .into_boxed_str(),
                 mtime: mtime_of(&dir_entry, sort),
                 path,
             });
@@ -596,7 +599,17 @@ fn natural_cmp_unicode(full_left: &str, full_right: &str, left: &str, right: &st
 
 /// Consume a run of ASCII digits as a number; leading zeros don't change value.
 fn take_ascii_number(bytes: &[u8], index: &mut usize) -> u128 {
-    let mut number: u128 = 0;
+    // Any 19 decimal digits fit in u64. Keep the wide, saturating path for longer runs.
+    let mut short = 0_u64;
+    for _ in 0..19 {
+        let Some(&byte @ b'0'..=b'9') = bytes.get(*index) else {
+            return u128::from(short);
+        };
+        short = short * 10 + u64::from(byte - b'0');
+        *index += 1;
+    }
+
+    let mut number = u128::from(short);
     while let Some(&byte) = bytes.get(*index) {
         if !byte.is_ascii_digit() {
             break;
@@ -673,6 +686,25 @@ mod tests {
         ); // stable
         assert_eq!(natural_cmp("x.jpg", "x.jpg"), Ordering::Equal);
         assert_eq!(natural_cmp("9.jpg", "10.jpg"), Ordering::Less);
+    }
+
+    #[test]
+    fn ascii_numbers_match_unicode_path_across_word_sizes() {
+        for digits in [
+            "9999999999999999999",
+            "10000000000000000000",
+            "18446744073709551616",
+            "000000000000000000007",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+        ] {
+            let name = format!("img{digits}-2.jpg");
+            let mut index = 3;
+            let expected = take_number(&mut name[index..].chars().peekable());
+
+            assert_eq!(take_ascii_number(name.as_bytes(), &mut index), expected);
+            assert_eq!(&name[index..], "-2.jpg");
+        }
     }
 
     #[test]

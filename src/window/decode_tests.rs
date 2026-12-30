@@ -67,7 +67,7 @@ fn prefetch_budget_never_blocks_a_foreground_decode() {
         assert_eq!(started, [first]);
 
         let cancel = gio::Cancellable::new();
-        let result = loader::decode(&second, &cancel, |_| unreachable!(), || Some(10))
+        let result = loader::decode(&second, &cancel, |_| unreachable!(), || Some(10), None)
             .await
             .unwrap();
         assert!(result.is_none());
@@ -136,13 +136,30 @@ fn large_folder_open_stays_responsive_and_latest_request_wins() {
     let decode_gate = gio::Cancellable::new();
     loader::SLOW_TEST.with(|paths| *paths.borrow_mut() = Some((Vec::new(), decode_gate.clone())));
     let context = glib::MainContext::default();
-    app.open_path(&large.path().join("00000.png"));
+    // Isolate the scan from renderer startup, which may outlast the whole scan.
+    app.present_default();
     context.block_on(async {
+        let clock = app.win.frame_clock().unwrap();
+        let painted = Rc::new(Cell::new(false));
+        let ready = painted.clone();
+        let handler = clock.connect_after_paint(move |_| ready.set(true));
+        let mapping = std::time::Instant::now();
+        while !painted.get() {
+            assert!(mapping.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(5)).await;
+        }
+        clock.disconnect(handler);
+
         let start = std::time::Instant::now();
+        app.open_path(&large.path().join("00000.png"));
+        assert_ne!(app.navigation.borrow().directory(), Some(large.path()));
+
         let mut last = start;
         let mut max_gap = Duration::ZERO;
         let mut ticks = 0;
-        while app.navigation.borrow().directory() != Some(large.path()) {
+        while app.navigation.borrow().directory() != Some(large.path())
+            || loader::SLOW_TEST.with(|state| state.borrow().as_ref().unwrap().0.is_empty())
+        {
             glib::timeout_future(Duration::from_millis(1)).await;
             let now = std::time::Instant::now();
             max_gap = max_gap.max(now.duration_since(last));
@@ -154,7 +171,11 @@ fn large_folder_open_stays_responsive_and_latest_request_wins() {
             "20,000 date-sorted media entries: {:?}, {ticks} GTK ticks, max gap {max_gap:?}",
             start.elapsed()
         );
-        assert!(ticks > 1);
+        // A fast scan can finish in one frame. Bound stalls even on slower scans.
+        assert!(
+            max_gap < Duration::from_millis(100),
+            "GTK stalled for {max_gap:?}"
+        );
         let first = large.path().join("00000.png");
         loader::SLOW_TEST.with(|state| {
             let state = state.borrow();
@@ -188,7 +209,7 @@ fn file_open_holds_early_frames_until_selection_and_discards_invalidations() {
     let context = glib::MainContext::default();
 
     let finish_early = |path: &Path| {
-        app.begin_open_decode(path);
+        app.begin_open_decode(path, None);
         context.block_on(async {
             let start = std::time::Instant::now();
             while app.opening.borrow().as_ref().unwrap().result.is_none() {
@@ -1292,6 +1313,70 @@ fn rotation_save_feedback_scopes_to_path_across_navigation_and_refresh() {
 
 #[test]
 #[ignore = "requires an isolated Wayland session; run separately"]
+fn unused_launch_work_is_cancelled() {
+    let app = edit_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("first.png");
+    write_test_image(&image, 11);
+    let prepared = loader::start_initial(image);
+    let cancel = prepared.cancel.clone();
+    app.start_with_initial(Some(prepared));
+    assert!(cancel.is_cancelled());
+
+    let video = dir.path().join("first.mp4");
+    std::fs::write(&video, []).unwrap();
+    let mut queue = ScanQueue::default();
+    let job = queue.request(video).unwrap();
+    let scan = App::scan_open(Rc::downgrade(&app), job, app.cfg.sort, true);
+    queue.cancel_all();
+    glib::MainContext::default().block_on(scan).unwrap();
+    assert!(app.video_init.borrow().is_none());
+
+    app.shutdown();
+    app.win.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland session; run separately"]
+fn launch_prioritizes_selected_image_and_rejects_superseded_frames() {
+    let app = edit_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a.png");
+    let second = dir.path().join("b.png");
+    write_test_image(&first, 11);
+    write_test_image(&second, 17);
+    let gate = gio::Cancellable::new();
+    loader::SLOW_TEST.with(|state| *state.borrow_mut() = Some((Vec::new(), gate.clone())));
+
+    app.open_path(&first);
+    glib::MainContext::default().block_on(async {
+        let started = std::time::Instant::now();
+        while app.navigation.borrow().current_path() != Some(first.as_path())
+            || loader::SLOW_TEST.with(|state| state.borrow().as_ref().unwrap().0.is_empty())
+        {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(5)).await;
+        }
+
+        glib::timeout_future(Duration::from_millis(20)).await;
+        let (started, _) = loader::SLOW_TEST.with(|state| state.take().unwrap());
+        assert_eq!(started, [first]);
+        app.open_path(&second);
+        wait_for_image(&app, &second, 17).await;
+        gate.cancel();
+        glib::timeout_future(Duration::from_millis(100)).await;
+        assert_eq!(app.view.texture_size(), Some((17, 1)));
+        assert_eq!(
+            app.navigation.borrow().current_path(),
+            Some(second.as_path())
+        );
+    });
+    app.shutdown();
+    app.win.destroy();
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland session; run separately"]
 fn deliberate_open_presents_once_before_delayed_results() {
     let app = edit_test_app();
     let dir = tempfile::tempdir().unwrap();
@@ -1605,6 +1690,7 @@ fn svg_zoom_requests_are_bounded_and_superseded_results_never_display() {
             &cancel,
             |nominal| svg_render_size(nominal, app.view.initial_image_zoom(nominal)),
             || None,
+            None,
         ))
         .unwrap()
         .unwrap();

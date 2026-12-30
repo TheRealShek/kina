@@ -62,9 +62,9 @@ impl App {
         );
         let more_btn = gtk::MenuButton::builder()
             .icon_name("kina-view-more-symbolic")
-            .menu_model(&more_menu)
             .tooltip_text("More controls")
             .build();
+        defer_menu(&more_btn, &more_menu);
         more_btn.add_css_class("flat");
         let window_controls = build_window_controls(&more_btn);
         overlay.add_overlay(&window_controls);
@@ -150,9 +150,9 @@ impl App {
         tracks_overlay.add_overlay(&tracks_active_dot);
         let tracks_btn = gtk::MenuButton::builder()
             .child(&tracks_overlay)
-            .menu_model(&tracks_menu)
             .tooltip_text("Subtitles and audio tracks")
             .build();
+        defer_menu(&tracks_btn, &tracks_menu);
         tracks_btn.set_always_show_arrow(false);
         tracks_btn.add_css_class("flat");
 
@@ -252,6 +252,7 @@ impl App {
             opening: RefCell::new(None),
             editable_mimes: RefCell::new(None),
             player: RefCell::new(None),
+            video_init: RefCell::new(None),
             operations: RefCell::new(OperationCoordinator::default()),
             presented: Cell::new(false),
             status_area,
@@ -1560,6 +1561,15 @@ fn build_info_bar() -> (
     )
 }
 
+fn defer_menu(button: &gtk::MenuButton, menu: &gio::Menu) {
+    let menu = menu.clone();
+    button.set_create_popup_func(move |button| {
+        if button.popover().is_none() {
+            button.set_menu_model(Some(&menu));
+        }
+    });
+}
+
 /// Top-right controls: More, separator, fullscreen, close across all media types.
 fn build_window_controls(more_btn: &gtk::MenuButton) -> gtk::Box {
     let window_controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
@@ -2322,9 +2332,9 @@ fn build_markup_controls() -> MarkupControls {
 
     let copy_menu_btn = gtk::MenuButton::builder()
         .icon_name("kina-go-down-symbolic")
-        .menu_model(&copy_menu)
         .tooltip_text("Save copy or clear all")
         .build();
+    defer_menu(&copy_menu_btn, &copy_menu);
     copy_menu_btn.update_property(&[gtk::accessible::Property::Label("More markup options")]);
     copy_menu_btn.add_css_class("flat");
     copy_menu_btn.add_css_class("markup-copy-more");
@@ -3365,6 +3375,36 @@ mod tests {
             22,
             "an escaped key must occupy the same column: {escaped}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland session"]
+    fn deferred_menu_opens_with_live_items_and_reuses_popover() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let button = gtk::MenuButton::new();
+        let menu = gio::Menu::new();
+        defer_menu(&button, &menu);
+        window.set_child(Some(&button));
+        window.present();
+        let settle = || {
+            glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(200)))
+        };
+        settle();
+        assert!(button.popover().is_none());
+
+        menu.append(Some("First"), None);
+        button.popup();
+        let popover = button.popover().unwrap();
+        assert!(popover.is_visible());
+        button.popdown();
+        settle();
+        menu.append(Some("Second"), None);
+        button.popup();
+        assert_eq!(button.popover().unwrap(), popover);
+        assert_eq!(button.menu_model().unwrap().n_items(), 2);
+        button.popdown();
+        window.destroy();
     }
 
     #[test]
