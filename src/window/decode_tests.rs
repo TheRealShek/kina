@@ -152,10 +152,14 @@ fn large_folder_open_stays_responsive_and_latest_request_wins() {
 
         let start = std::time::Instant::now();
         app.open_path(&large.path().join("00000.png"));
+        assert_ne!(app.navigation.borrow().directory(), Some(large.path()));
+
         let mut last = start;
         let mut max_gap = Duration::ZERO;
         let mut ticks = 0;
-        while app.navigation.borrow().directory() != Some(large.path()) {
+        while app.navigation.borrow().directory() != Some(large.path())
+            || loader::SLOW_TEST.with(|state| state.borrow().as_ref().unwrap().0.is_empty())
+        {
             glib::timeout_future(Duration::from_millis(1)).await;
             let now = std::time::Instant::now();
             max_gap = max_gap.max(now.duration_since(last));
@@ -167,7 +171,11 @@ fn large_folder_open_stays_responsive_and_latest_request_wins() {
             "20,000 date-sorted media entries: {:?}, {ticks} GTK ticks, max gap {max_gap:?}",
             start.elapsed()
         );
-        assert!(ticks > 1);
+        // A fast scan can finish in one frame. Bound stalls even on slower scans.
+        assert!(
+            max_gap < Duration::from_millis(100),
+            "GTK stalled for {max_gap:?}"
+        );
         let first = large.path().join("00000.png");
         loader::SLOW_TEST.with(|state| {
             let state = state.borrow();
